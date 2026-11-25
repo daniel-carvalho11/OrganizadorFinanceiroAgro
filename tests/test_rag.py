@@ -178,5 +178,76 @@ def test_contexto_separa_compras_e_vendas_com_subtotais(client, gemini):
 
     compras = prompt.index("=== COMPRAS (Despesas / Contas a Pagar): 2 lançamento(s), subtotal R$ 1.000,00 ===")
     vendas = prompt.index("=== VENDAS (Receitas / Contas a Receber): 1 lançamento(s), subtotal R$ 5.000,00 ===")
-    assert compras < prompt.index("Posto") < vendas < prompt.index("Cerealista")
+    assert compras < prompt.index("Posto", compras) < vendas < prompt.index("Cerealista", vendas)
     assert "compras R$ 1.000,00 | vendas R$ 5.000,00 | saldo (vendas - compras) R$ 4.000,00" in prompt
+
+
+def test_contexto_traz_totais_sql_por_categoria_e_pessoa(client, gemini):
+    _lancar(client, "1", "Posto", "Diesel", valor=850)
+    _lancar(client, "2", "Posto", "Gasolina", valor=150)
+    _lancar(client, "3", "Agro Sementes", "Semente", valor=400, categorias=["INSUMOS AGRÍCOLAS"])
+
+    Agent3(api_key="teste").run_query("Quanto gastei por fornecedor?", "simples")
+    prompt = gemini.prompts[0]
+
+    assert "- Despesa | MANUTENÇÃO E OPERAÇÃO: 2 lançamento(s), total R$ 1.000,00" in prompt
+    assert "- Despesa | INSUMOS AGRÍCOLAS: 1 lançamento(s), total R$ 400,00" in prompt
+    assert "- Posto: 2 lançamento(s), total R$ 1.000,00" in prompt
+
+
+def test_selecao_dinamica_respeita_minimo_e_maximo():
+    from agents.agent3.agent_RAG import MAX_K, MIN_K
+    proximos = [{"similaridade": 0.90 - i * 0.001} for i in range(50)]
+    assert len(Agent3._selecionar_relevantes(proximos)) == MAX_K
+    distantes = [{"similaridade": 0.90 - i * 0.05} for i in range(50)]
+    assert len(Agent3._selecionar_relevantes(distantes)) == MIN_K
+    assert Agent3._selecionar_relevantes([]) == []
+
+
+def test_retentativa_em_limite_de_uso_do_gemini(client, gemini, monkeypatch):
+    from google.genai import errors
+    monkeypatch.setattr(agent_RAG, "ESPERA_INICIAL", 0)
+    _lancar(client, "1", "Posto", "Diesel")
+    falhas = {"n": 0}
+    gerar_original = gemini.generate_content
+
+    def gerar(model, contents, config):
+        if falhas["n"] < 1:
+            falhas["n"] += 1
+            raise errors.ClientError(429, {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})
+        return gerar_original(model, contents, config)
+
+    monkeypatch.setattr(gemini, "generate_content", gerar)
+    resultado = Agent3(api_key="teste").run_query("diesel", "embeddings")
+    assert resultado["resposta"] == "Resposta gerada com base nos dados." and falhas["n"] == 1
+
+
+def test_limite_de_uso_persistente_vira_mensagem_amigavel(client, gemini, monkeypatch):
+    from google.genai import errors
+    monkeypatch.setattr(agent_RAG, "ESPERA_INICIAL", 0)
+    _lancar(client, "1", "Posto", "Diesel")
+
+    def embed(model, contents, config):
+        raise errors.ClientError(429, {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})
+
+    monkeypatch.setattr(gemini, "embed_content", embed)
+    res = client.post("/api/rag/consulta", json={"pergunta": "diesel", "modo": "embeddings", "api_key": "teste"})
+    assert res.status_code == 500
+    assert "limite de uso" in res.get_json()["message"]
+
+
+def test_gravacao_agenda_indexacao_em_segundo_plano(client, monkeypatch):
+    import main
+    chamadas = []
+    monkeypatch.setenv("GEMINI_API_KEY", "teste")
+    monkeypatch.setitem(main.app.config, "TESTING", False)
+    monkeypatch.setattr(main.threading, "Thread", lambda target, daemon: SimpleNamespace(start=lambda: chamadas.append(target)))
+    monkeypatch.setitem(main._indexacao, "rodando", False)
+    monkeypatch.setitem(main._indexacao, "pendente", False)
+
+    _lancar(client, "1", "Posto", "Diesel")
+    assert len(chamadas) == 1                       # lançamento novo agenda a indexação
+    _lancar(client, "2", "Posto", "Gasolina")
+    assert len(chamadas) == 1 and main._indexacao["pendente"]  # já rodando: só marca pendente
+    client.get("/api/movimentos")
+    assert len(chamadas) == 1                       # leitura não agenda nada

@@ -78,6 +78,18 @@ Modos de busca:
 
 A chave do Gemini vem da tela (a mesma salva na aba de extração) ou da `GEMINI_API_KEY` do `.env`.
 
+Robustez e qualidade da busca:
+- **Seleção dinâmica:** no modo Embeddings entram todos os lançamentos próximos do mais parecido
+  (mínimo 10, máximo 30), para que perguntas com muitas notas do mesmo assunto não fiquem cortadas.
+- **Totais em SQL:** o contexto traz os totais por categoria e por fornecedor/cliente de **todo** o banco,
+  então as somas não dependem de quantos lançamentos a busca trouxe.
+- **Novas tentativas:** falhas passageiras do Gemini (limite de uso 429, sobrecarga 5xx) são repetidas
+  automaticamente; se persistirem, a tela mostra uma mensagem clara.
+- **Índice em segundo plano:** com `GEMINI_API_KEY` configurada no servidor (Render → Environment), cada nota
+  lançada/alterada é vetorizada logo após a gravação. Sem a variável, isso acontece na primeira pesquisa.
+- No PostgreSQL, a atualização do índice usa uma trava (`pg_advisory_xact_lock`) para os dois workers do
+  gunicorn não gravarem ao mesmo tempo.
+
 ## Testes
 ```bash
 pytest -q
