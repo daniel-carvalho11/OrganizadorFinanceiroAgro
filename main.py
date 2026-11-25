@@ -1,5 +1,6 @@
 import os
 import subprocess
+import threading
 from dotenv import load_dotenv
 from flask import Flask, request, jsonify, render_template
 
@@ -10,7 +11,7 @@ from agents.agent1 import Agent1
 from agents.agent2 import Agent2
 from agents.agent3 import Agent3
 from agents.agent3.agent_RAG import ErroConsultaRAG
-from database import init_db, descrever_banco
+from database import init_db, descrever_banco, SessionLocal
 import servico_cadastros
 import servico_relatorios
 
@@ -24,6 +25,50 @@ except Exception as err:
     print(f"Aviso ao inicializar DB: {err}")
 
 agent2 = Agent2()
+
+# =====================================================================
+# Índice vetorial do RAG em segundo plano
+# Depois de gravar/alterar lançamentos, vetoriza as notas novas fora da requisição,
+# para que a pesquisa com embeddings não precise fazer isso (e não estoure o tempo).
+# Requer GEMINI_API_KEY no ambiente; sem ela, o índice é atualizado na própria pesquisa.
+# =====================================================================
+ROTAS_QUE_ALTERAM_LANCAMENTOS = ("/api/movimentos", "/api/confirmar-lancamento", "/api/parcelas", "/api/pessoas", "/api/classificacoes")
+_indexacao = {"trava": threading.Lock(), "rodando": False, "pendente": False}
+
+
+def _indexar_em_segundo_plano():
+    while True:
+        try:
+            info = Agent3().atualizar_indice()
+            if info.get("atualizados_agora") or info.get("removidos_agora"):
+                app.logger.info("Índice RAG atualizado em segundo plano: %s", info)
+        except Exception:
+            app.logger.exception("Falha ao atualizar o índice RAG em segundo plano")
+        finally:
+            SessionLocal.remove()
+        with _indexacao["trava"]:
+            if not _indexacao["pendente"]:
+                _indexacao["rodando"] = False
+                return
+            _indexacao["pendente"] = False  # houve nova gravação durante a indexação: roda de novo
+
+
+@app.after_request
+def agendar_indexacao_rag(resposta):
+    if (
+        request.method in ("POST", "PUT", "PATCH")
+        and request.path.startswith(ROTAS_QUE_ALTERAM_LANCAMENTOS)
+        and resposta.status_code < 400
+        and os.getenv("GEMINI_API_KEY")
+        and not app.config.get("TESTING")
+    ):
+        with _indexacao["trava"]:
+            if _indexacao["rodando"]:
+                _indexacao["pendente"] = True
+            else:
+                _indexacao["rodando"] = True
+                threading.Thread(target=_indexar_em_segundo_plano, daemon=True).start()
+    return resposta
 
 def get_deploy_info():
     """Recupera informações do commit e ambiente de execução."""

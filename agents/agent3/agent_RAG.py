@@ -19,18 +19,21 @@ import hashlib
 import json
 import math
 import os
+import time
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm.exc import StaleDataError
 
 from database import SessionLocal
-from models import MovimentoContas, MovimentoHasClassificacao, Parcela, RagEmbedding
+from models import Classificacao, MovimentoContas, MovimentoHasClassificacao, Parcela, Pessoa, RagEmbedding
 
 load_dotenv()
 
@@ -39,12 +42,52 @@ MODELOS_GERACAO = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.5-flash-lit
 MODELO_EMBEDDING = "gemini-embedding-001"
 DIMENSAO_EMBEDDING = 768
 LIMITE_REGISTROS = 20   # RAG simples: limita o contexto para manter o desempenho
-TOP_K = 10              # RAG com embeddings: quantidade de lançamentos mais próximos
+# RAG com embeddings: quantidade de lançamentos enviados ao modelo.
+# Entram todos os que estiverem a até MARGEM_SIMILARIDADE do mais parecido, com no mínimo
+# MIN_K e no máximo MAX_K. Assim, perguntas com muitos lançamentos do mesmo assunto não ficam cortadas.
+MIN_K = 10
+MAX_K = 30
+MARGEM_SIMILARIDADE = 0.03
 LOTE_EMBEDDING = 50     # textos enviados por chamada à API de embeddings
+LIMITE_PESSOAS = 15     # fornecedores/clientes listados nos totais por pessoa
+
+# Falhas passageiras do Gemini (limite de uso, sobrecarga): tenta de novo com espera crescente
+CODIGOS_TEMPORARIOS = {429, 500, 502, 503, 504}
+TENTATIVAS_GEMINI = 3
+ESPERA_INICIAL = 2.0    # segundos (2s, 4s...)
+TRAVA_INDICE_PG = 24681357  # pg_advisory_xact_lock: um worker por vez atualiza o índice
 
 
 class ErroConsultaRAG(RuntimeError):
     """Falha operacional associada a uma etapa da consulta."""
+
+
+def _erro_temporario(erro: Exception) -> bool:
+    if isinstance(erro, genai_errors.APIError):
+        return erro.code in CODIGOS_TEMPORARIOS
+    nome = type(erro).__name__.lower()
+    return "timeout" in nome or "connect" in nome
+
+
+def _mensagem_erro_gemini(erro: Exception, padrao: str) -> str:
+    """Mensagem amigável para falhas do Gemini; mantém a mensagem padrão nos demais casos."""
+    if isinstance(erro, genai_errors.APIError):
+        if erro.code == 429:
+            return "O Gemini atingiu o limite de uso no momento. Aguarde cerca de 1 minuto e tente de novo."
+        if erro.code in CODIGOS_TEMPORARIOS:
+            return "O Gemini está instável no momento. Tente de novo em alguns segundos."
+    return padrao
+
+
+def _com_retentativa(chamada, tentativas: int = TENTATIVAS_GEMINI):
+    """Executa a chamada ao Gemini repetindo em falhas passageiras (429/5xx/timeout)."""
+    for tentativa in range(tentativas):
+        try:
+            return chamada()
+        except Exception as erro:
+            if tentativa == tentativas - 1 or not _erro_temporario(erro):
+                raise
+            time.sleep(ESPERA_INICIAL * (2 ** tentativa))
 
 SYSTEM_INSTRUCTION = """Você é um assistente de gestão financeira de uma propriedade rural.
 Responda em português do Brasil, usando SOMENTE os dados fornecidos no contexto.
@@ -55,6 +98,9 @@ Regras:
 - Valores em reais (R$ 1.234,56) e datas no formato dd/mm/aaaa.
 - Use os subtotais e totais já calculados no contexto em vez de refazer as contas.
 - Considere só os lançamentos que respondem à pergunta; se somar apenas parte deles, mostre o cálculo resumido.
+- Para totais por categoria (classificação) ou por fornecedor/cliente, use as seções "Totais por categoria" e
+  "Totais por fornecedor/cliente": elas somam TODOS os lançamentos ativos do banco, enquanto a lista de
+  lançamentos pode trazer só uma parte deles. Se usar esses totais, diga que eles abrangem todo o banco.
 
 Formato da resposta:
 1. Comece com uma frase curta respondendo diretamente à pergunta.
@@ -138,7 +184,7 @@ class Agent3:
         except ErroConsultaRAG:
             raise
         except Exception as erro:
-            raise ErroConsultaRAG(f"Falha na etapa de {etapa}.") from erro
+            raise ErroConsultaRAG(_mensagem_erro_gemini(erro, f"Falha na etapa de {etapa}.")) from erro
         finally:
             if not self.db_session:
                 session.close()
@@ -208,17 +254,32 @@ class Agent3:
             key=lambda r: r["similaridade"],
             reverse=True,
         )
-        return ranking[:TOP_K], info
+        return self._selecionar_relevantes(ranking), info
 
-    def _sincronizar_indice(self, session: Session) -> Tuple[List[Tuple[MovimentoContas, str, List[float]]], Dict[str, int]]:
-        """Mantém a tabela rag_embeddings igual aos lançamentos ativos.
+    @staticmethod
+    def _selecionar_relevantes(ranking: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Mantém os lançamentos próximos do mais parecido (entre MIN_K e MAX_K)."""
+        if not ranking:
+            return []
+        corte = ranking[0]["similaridade"] - MARGEM_SIMILARIDADE
+        proximos = [r for r in ranking[:MAX_K] if r["similaridade"] >= corte]
+        return proximos if len(proximos) >= MIN_K else ranking[:MIN_K]
 
-        Gera embeddings só para lançamentos novos ou alterados (hash do texto diferente)
-        e remove do índice os lançamentos excluídos (inativos).
-        """
+    def atualizar_indice(self) -> Dict[str, int]:
+        """Atualiza o índice vetorial fora de uma consulta (ex.: logo após lançar uma nota)."""
+        if not self.client:
+            raise ValueError("Chave GEMINI_API_KEY não configurada.")
+        session = self._get_session()
+        try:
+            return self._sincronizar_indice(session)[1]
+        finally:
+            if not self.db_session:
+                session.close()
+
+    def _estado_indice(self, session: Session):
+        """Compara os lançamentos ativos com o índice gravado e diz o que falta atualizar."""
         movimentos = self._consulta_ativos(session).all()
         existentes = {e.id_movimento_contas: e for e in session.query(RagEmbedding).all()}
-
         textos = {m.id_movimento_contas: self._texto_movimento(m) for m in movimentos}
         hashes = {mid: hashlib.sha256(t.encode("utf-8")).hexdigest() for mid, t in textos.items()}
         pendentes = [
@@ -227,6 +288,22 @@ class Agent3:
             or existentes[m.id_movimento_contas].hash_texto != hashes[m.id_movimento_contas]
             or existentes[m.id_movimento_contas].modelo != MODELO_EMBEDDING
         ]
+        removidos = [emb for mid, emb in existentes.items() if mid not in textos]
+        return movimentos, existentes, textos, hashes, pendentes, removidos
+
+    def _sincronizar_indice(self, session: Session) -> Tuple[List[Tuple[MovimentoContas, str, List[float]]], Dict[str, int]]:
+        """Mantém a tabela rag_embeddings igual aos lançamentos ativos.
+
+        Gera embeddings só para lançamentos novos ou alterados (hash do texto diferente)
+        e remove do índice os lançamentos excluídos (inativos). No PostgreSQL, a escrita
+        acontece sob uma trava (advisory lock) para que dois workers não gravem ao mesmo tempo.
+        """
+        estado = self._estado_indice(session)
+        if (estado[4] or estado[5]) and session.get_bind().dialect.name == "postgresql":
+            session.rollback()  # encerra a leitura e reabre a transação já com a trava
+            session.execute(text("SELECT pg_advisory_xact_lock(:chave)"), {"chave": TRAVA_INDICE_PG})
+            estado = self._estado_indice(session)  # outro worker pode ter atualizado enquanto esperávamos
+        movimentos, existentes, textos, hashes, pendentes, removidos = estado
 
         ids_pendentes = {m.id_movimento_contas for m in pendentes}
         vetores_por_id = {
@@ -234,11 +311,8 @@ class Agent3:
             if mid in textos and mid not in ids_pendentes
         }
 
-        removidos = 0
-        for mid, emb in existentes.items():
-            if mid not in textos:
-                session.delete(emb)
-                removidos += 1
+        for emb in removidos:
+            session.delete(emb)
 
         if pendentes:
             vetores = self._embed([textos[m.id_movimento_contas] for m in pendentes], "RETRIEVAL_DOCUMENT")
@@ -255,13 +329,13 @@ class Agent3:
         if pendentes or removidos:
             try:
                 session.commit()
-            except IntegrityError:
-                # Outra requisição pode ter gravado o mesmo índice ao mesmo tempo; os vetores
-                # calculados continuam válidos para esta consulta e serão regravados na próxima.
+            except (IntegrityError, StaleDataError):
+                # Conflito com outra gravação simultânea: os vetores calculados continuam
+                # válidos para esta consulta e o índice é regravado na próxima.
                 session.rollback()
 
         indice = [(m, textos[m.id_movimento_contas], vetores_por_id[m.id_movimento_contas]) for m in movimentos]
-        info = {"total_indexados": len(indice), "atualizados_agora": len(pendentes), "removidos_agora": removidos}
+        info = {"total_indexados": len(indice), "atualizados_agora": len(pendentes), "removidos_agora": len(removidos)}
         return indice, info
 
     def _embed(self, textos: List[str], task_type: str) -> List[List[float]]:
@@ -271,16 +345,16 @@ class Agent3:
         try:
             for inicio in range(0, len(textos), LOTE_EMBEDDING):
                 lote = textos[inicio:inicio + LOTE_EMBEDDING]
-                resposta = self.client.models.embed_content(
+                resposta = _com_retentativa(lambda: self.client.models.embed_content(
                     model=MODELO_EMBEDDING,
                     contents=lote,
                     config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=DIMENSAO_EMBEDDING),
-                )
+                ))
                 if len(resposta.embeddings or []) != len(lote):
                     raise RuntimeError("O Gemini devolveu uma quantidade inesperada de vetores.")
                 vetores.extend(list(e.values) for e in resposta.embeddings)
         except Exception as erro:
-            raise ErroConsultaRAG(f"Falha ao gerar embeddings {origem} pelo Gemini.") from erro
+            raise ErroConsultaRAG(_mensagem_erro_gemini(erro, f"Falha ao gerar embeddings {origem} pelo Gemini.")) from erro
         return vetores
 
     # ------------------------------------------------------------------
@@ -334,9 +408,57 @@ class Agent3:
             linhas.append(f"{rotulo}: {qtd} lançamentos ativos, total {_moeda(total)}, saldo em aberto {_moeda(saldo)}")
         return "\n".join(linhas)
 
+    @staticmethod
+    def _totais_por_categoria(session: Session) -> str:
+        """Soma de TODOS os lançamentos ativos por classificação (consulta SQL)."""
+        linhas = (
+            session.query(
+                Classificacao.tipo, Classificacao.descricao,
+                func.count(func.distinct(MovimentoContas.id_movimento_contas)),
+                func.coalesce(func.sum(MovimentoContas.valor_total), 0),
+            )
+            .join(MovimentoHasClassificacao, MovimentoHasClassificacao.id_classificacao == Classificacao.id_classificacao)
+            .join(MovimentoContas, MovimentoContas.id_movimento_contas == MovimentoHasClassificacao.id_movimento_contas)
+            .filter(MovimentoContas.status == "ativo")
+            .group_by(Classificacao.tipo, Classificacao.descricao)
+            .order_by(Classificacao.tipo, func.sum(MovimentoContas.valor_total).desc())
+            .all()
+        )
+        if not linhas:
+            return "nenhum lançamento classificado"
+        return "\n".join(
+            f"- {tipo} | {descricao}: {qtd} lançamento(s), total {_moeda(total)}"
+            for tipo, descricao, qtd, total in linhas
+        )
+
+    @staticmethod
+    def _totais_por_pessoa(session: Session) -> str:
+        """Soma de TODOS os lançamentos ativos por fornecedor (despesas) e por cliente (receitas)."""
+        blocos = []
+        for tipo, rotulo in (("Despesa", "Fornecedores (compras)"), ("Receita", "Clientes (vendas)")):
+            pessoa = aliased(Pessoa)
+            linhas = (
+                session.query(
+                    pessoa.razao_social,
+                    func.count(MovimentoContas.id_movimento_contas),
+                    func.coalesce(func.sum(MovimentoContas.valor_total), 0),
+                )
+                .join(pessoa, pessoa.id_pessoa == MovimentoContas.id_pessoa_emitente)
+                .filter(MovimentoContas.status == "ativo", MovimentoContas.tipo == tipo)
+                .group_by(pessoa.razao_social)
+                .order_by(func.sum(MovimentoContas.valor_total).desc())
+                .limit(LIMITE_PESSOAS)
+                .all()
+            )
+            if linhas:
+                blocos.append(f"{rotulo}, maiores {len(linhas)}:\n" + "\n".join(
+                    f"- {nome}: {qtd} lançamento(s), total {_moeda(total)}" for nome, qtd, total in linhas
+                ))
+        return "\n".join(blocos) or "nenhum lançamento"
+
     def _montar_contexto(self, registros: List[Dict[str, Any]], modo: str, session: Session) -> str:
         if modo == "embeddings":
-            cabecalho = f"Lançamentos mais relacionados à pergunta (busca semântica, top {len(registros)})"
+            cabecalho = f"Lançamentos mais relacionados à pergunta (busca semântica, {len(registros)} mais próximos)"
         else:
             cabecalho = f"Lançamentos ativos mais recentes ({len(registros)} de no máximo {LIMITE_REGISTROS})"
 
@@ -364,6 +486,9 @@ class Agent3:
         return (
             f"Data de hoje: {_data(date.today())}\n\n"
             f"Resumo geral do banco:\n{self._resumo_geral(session)}\n\n"
+            f"Totais por categoria (todos os lançamentos ativos; um lançamento com duas categorias conta nas duas):\n"
+            f"{self._totais_por_categoria(session)}\n\n"
+            f"Totais por fornecedor/cliente (todos os lançamentos ativos):\n{self._totais_por_pessoa(session)}\n\n"
             f"{cabecalho}:\n\n" + "\n\n".join(secoes) + f"\n\n{totais}"
         )
 
@@ -382,7 +507,7 @@ Pergunta: {user_query}
         ultimo_erro = None
         for modelo in MODELOS_GERACAO:
             try:
-                response = self.client.models.generate_content(
+                response = _com_retentativa(lambda: self.client.models.generate_content(
                     model=modelo,
                     contents=prompt,
                     config=types.GenerateContentConfig(
@@ -391,7 +516,7 @@ Pergunta: {user_query}
                         thinking_config=types.ThinkingConfig(thinking_budget=0),
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                     ),
-                )
+                ), tentativas=2)
                 texto = (response.text or "").strip()
                 if texto:
                     return texto, modelo
