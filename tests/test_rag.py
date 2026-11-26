@@ -212,6 +212,8 @@ def test_retentativa_em_limite_de_uso_do_gemini(client, gemini, monkeypatch):
     gerar_original = gemini.generate_content
 
     def gerar(model, contents, config):
+        assert config.thinking_config.thinking_level == "MINIMAL"
+        assert config.thinking_config.thinking_budget is None
         if falhas["n"] < 1:
             falhas["n"] += 1
             raise errors.ClientError(429, {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})

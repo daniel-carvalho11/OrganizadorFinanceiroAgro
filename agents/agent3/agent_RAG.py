@@ -17,6 +17,7 @@ Dois modos de recuperação:
 
 import hashlib
 import json
+import logging
 import math
 import os
 import time
@@ -36,6 +37,7 @@ from database import SessionLocal
 from models import Classificacao, MovimentoContas, MovimentoHasClassificacao, Parcela, Pessoa, RagEmbedding
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 MODOS = ("simples", "embeddings")
 MODELOS_GERACAO = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
@@ -513,14 +515,17 @@ Pergunta: {user_query}
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_INSTRUCTION,
                         temperature=0.2,
-                        thinking_config=types.ThinkingConfig(thinking_budget=0),
+                        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                     ),
                 ), tentativas=2)
                 texto = (response.text or "").strip()
                 if texto:
                     return texto, modelo
+                logger.warning("Gemini não retornou texto (modelo=%s)", modelo)
                 ultimo_erro = RuntimeError(f"O modelo {modelo} não retornou texto.")
             except Exception as e:
+                logger.warning("Falha de geração no Gemini (modelo=%s, erro=%s, código=%s)",
+                               modelo, type(e).__name__, getattr(e, "code", None))
                 ultimo_erro = e
         raise ultimo_erro
