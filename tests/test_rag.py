@@ -130,6 +130,28 @@ def test_perguntas_com_e_sem_interrogacao_usam_a_mesma_busca(client, gemini, mod
         assert consultas[0] == consultas[1]
 
 
+def test_gasto_adubo_consulta_mes_inteiro_sem_chave(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _lancar(client, "990.701.037", "Adubos Vereda Bronze", "Adubo NPK 20-05-20 e composto orgânico",
+            valor=1048.92, data="2026-10-19")
+    _lancar(client, "2", "Insumos", "Ureia", valor=100, data="2026-10-31")
+    _lancar(client, "3", "Adubos Vereda Bronze", "Mangueira", data="2026-10-01")
+    _lancar(client, "4", "Insumos", "NPK", data="2026-11-01")
+    _lancar(client, "5", "Cliente", "Fertilizante", tipo="Receita", data="2026-10-02")
+    inativo = _lancar(client, "6", "Insumos", "Adubo", data="2026-10-05")
+    client.patch(f"/api/movimentos/{inativo}/status", json={"status": "inativo"})
+    for modo in ("simples", "embeddings"):
+        for produto in ("adudo", "adubo", "fertilizantes"):
+            for final in ("", "?"):
+                pergunta = f"Quanto gastei com {produto} em outubro de 2026{final}"
+                res = client.post("/api/rag/consulta", json={"pergunta": pergunta, "modo": modo})
+                assert res.status_code == 200
+                dados = res.get_json()
+                assert [f["numero_nota_fiscal"] for f in dados["fontes"]] == ["990.701.037", "2"]
+                assert "R$ 1.148,92" in dados["resposta"] and "notas inteiras" in dados["resposta"]
+                assert dados["modelo"] is None
+
+
 def test_indice_vetorial_so_recalcula_o_que_mudou(client, gemini):
     id_a = _lancar(client, "1", "Posto", "Diesel")
     id_b = _lancar(client, "2", "Loja", "Rolamento")

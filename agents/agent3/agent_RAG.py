@@ -22,6 +22,7 @@ import os
 import re
 import time
 import unicodedata
+from calendar import monthrange
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -140,12 +141,21 @@ PADRAO_TOTAL_NF = re.compile(
     rf"(?:qual\s+(?:é\s+)?o\s+)?(?:valor(?:\s+total)?|total)\s+d[ae]\s+(?:{PADRAO_NF.pattern})",
     re.I,
 )
+MESES = "janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro".split()
+GASTO_ADUBO = re.compile(
+    r"quanto\s+(?:eu\s+)?gastei\s+com\s+(?:adubos?|fertilizantes?)\s+em\s+("
+    + "|".join(MESES) + r")\s+(?:de\s+)?([1-9]\d{3})", re.I,
+)
 
 SYSTEM_INSTRUCTION = """Você é um assistente de gestão financeira de uma propriedade rural.
 Responda em português do Brasil, usando SOMENTE os dados fornecidos no contexto.
 Regras:
 - Não invente valores, datas, pessoas ou lançamentos que não estejam nos dados.
 - Se os dados não forem suficientes para responder, diga isso claramente e explique o que falta.
+- Considere erros de digitação evidentes quando a descrição do produto confirmar a interpretação.
+  Se uma nota contém o produto procurado, cite a compra mesmo que falte o preço individual.
+  Em notas com vários produtos, identifique o valor da nota inteira e só atribua um valor ao item
+  quando houver um preço específico nos dados.
 - Cite os lançamentos usados pelo número (ex.: Lançamento #12, NF 000.084.682).
 - Valores em reais (R$ 1.234,56) e datas no formato dd/mm/aaaa.
 - Use os subtotais e totais já calculados no contexto em vez de refazer as contas.
@@ -156,12 +166,10 @@ Regras:
 
 Formato da resposta:
 1. Comece com uma frase curta respondendo diretamente à pergunta.
-2. Se houver compras relevantes, escreva a linha **Compras (Contas a Pagar)** e, abaixo, uma linha "- " por lançamento
-   (fornecedor, o que foi comprado, data, valor e situação das parcelas), terminando com "Subtotal de compras: R$ ...".
-3. Se houver vendas relevantes, escreva a linha **Vendas (Contas a Receber)** no mesmo formato
-   (cliente, o que foi vendido, data, valor e situação), terminando com "Subtotal de vendas: R$ ...".
-4. Termine com a linha **Total**: valor total de compras, de vendas e o saldo (vendas - compras), mostrando só o que se aplica.
-- Omita a seção que não tiver lançamentos relevantes para a pergunta.
+2. Quando a pergunta pedir apenas números de notas ou nomes de produtos, liste os dados solicitados e suas fontes.
+3. Em um resumo financeiro, agrupe os lançamentos relevantes em compras e vendas e informe os subtotais solicitados.
+4. Informe parcelas, saldos e vencimentos somente quando solicitados. Para a situação de cada parcela,
+   reproduza a situação registrada no contexto.
 - Não use tabelas nem títulos com "#"."""
 
 
@@ -221,7 +229,9 @@ class Agent3:
             raise ValueError("Digite uma pergunta sobre os lançamentos.")
         if modo not in MODOS:
             raise ValueError(f"Modo de busca inválido: {modo}. Use 'simples' ou 'embeddings'.")
-        if not self.client:
+        consulta = re.sub(r"\badudo(s?)\b", r"adubo\1", consulta, flags=re.I)
+        gasto_adubo = GASTO_ADUBO.fullmatch(consulta)
+        if not self.client and not gasto_adubo:
             raise ValueError("Chave GEMINI_API_KEY não configurada no ambiente ou na tela.")
 
         session = self._get_session()
@@ -229,6 +239,8 @@ class Agent3:
         prazo = inicio + PRAZO_CONSULTA_S
         etapa = "consulta de lançamentos no banco"
         try:
+            if gasto_adubo:
+                return self._gasto_adubo_mes(query, modo, session, *gasto_adubo.groups())
             info_indice = None
             numeros = {normalizar_numero_nf(nf) for nf in PADRAO_NF.findall(consulta)} - {""}
             if numeros:
@@ -284,6 +296,33 @@ class Agent3:
                         modo, etapa, (time.monotonic() - inicio) * 1000)
             if not self.db_session:
                 session.close()
+
+    @staticmethod
+    def _gasto_adubo_mes(query, modo, session, mes, ano):
+        mes = mes.lower()
+        numero_mes = MESES.index(mes) + 1
+        ano = int(ano)
+        inicio = date(ano, numero_mes, 1)
+        fim = inicio.replace(day=monthrange(ano, numero_mes)[1])
+        despesas = Agent3._consulta_ativos(session).filter(
+            MovimentoContas.tipo == "Despesa", MovimentoContas.data_emissao.between(inicio, fim),
+        ).order_by(MovimentoContas.data_emissao, MovimentoContas.id_movimento_contas).all()
+        termos = {"adubo", "adubos", "fertilizante", "fertilizantes", "npk", "ureia"}
+        notas = [m for m in despesas if termos & _termos(m.descricao_produtos or "")]
+        if notas:
+            total = sum(m.valor_total for m in notas)
+            linhas = [f"Em {mes} de {ano}, o total das notas de compra que mencionam adubo ou fertilizante foi {_moeda(total)}."]
+            for m in notas:
+                linhas.append(f"- NF {m.numero_nota_fiscal or 'sem número'} (lançamento #{m.id_movimento_contas}), "
+                              f"{_data(m.data_emissao)}: {m.descricao_produtos.strip()} — {_moeda(m.valor_total)}.")
+            linhas.append("Os valores são das notas inteiras. Para isolar o gasto com adubo em uma nota mista, "
+                          "é necessário o valor de cada item.")
+        else:
+            linhas = [f"Em {mes} de {ano}, nenhuma despesa ativa emitida no período menciona "
+                      "adubo, fertilizante, NPK ou ureia na descrição dos produtos."]
+        resultado = Agent3._resultado(query, modo, "\n\n".join(linhas), None, [{"movimento": m} for m in notas], None)
+        resultado["busca"] = "produto e mês de emissão"
+        return resultado
 
     @staticmethod
     def _resultado(query, modo, resposta, modelo, registros, info_indice) -> Dict[str, Any]:
