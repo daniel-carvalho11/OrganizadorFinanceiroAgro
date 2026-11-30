@@ -65,6 +65,7 @@ class MovimentoContas(Base):
     # Relacionamentos ORM
     emitente = relationship("Pessoa", foreign_keys=[id_pessoa_emitente], back_populates="movimentos_emitidos")
     destinatario = relationship("Pessoa", foreign_keys=[id_pessoa_destinatario], back_populates="movimentos_recebidos")
+    itens = relationship("ItemNota", cascade="all, delete-orphan", order_by="ItemNota.id")
     parcelas = relationship("Parcela", back_populates="movimento", cascade="all, delete-orphan")
     classificacoes_associadas = relationship("MovimentoHasClassificacao", back_populates="movimento", cascade="all, delete-orphan")
 
@@ -82,6 +83,17 @@ class MovimentoContas(Base):
             "parcelas": [p.to_dict() for p in self.parcelas],
             "classificacoes": [c.to_dict() for c in self.classificacoes_associadas]
         }
+
+
+class ItemNota(Base):
+    __tablename__ = "itens_nota"
+
+    id = Column(Integer, primary_key=True)
+    id_movimento_contas = Column(Integer, ForeignKey("movimento_contas.id_movimento_contas", ondelete="CASCADE"), nullable=False, index=True)
+    descricao = Column(Text, nullable=False)
+    quantidade = Column(Numeric(16, 4))
+    valor_unitario = Column(Numeric(18, 10))
+    valor_total = Column(Numeric(14, 2))
 
 
 class Parcela(Base):

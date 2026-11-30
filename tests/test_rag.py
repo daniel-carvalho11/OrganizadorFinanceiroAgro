@@ -1,4 +1,5 @@
 """Agent3 (RAG simples e RAG com embeddings) e a rota /api/rag/consulta, com o Gemini simulado."""
+from datetime import date, timedelta
 import unicodedata
 from types import SimpleNamespace
 
@@ -62,7 +63,7 @@ def test_rag_simples_limita_a_20_ativos_e_monta_prompt(client, gemini):
     ids = [_lancar(client, f"NF{i}", f"Fornecedor {i}", "Peças diversas", data=f"2025-01-{i + 1:02d}") for i in range(22)]
     client.patch(f"/api/movimentos/{ids[-1]}/status", json={"status": "inativo"})
 
-    resultado = Agent3(api_key="teste").run_query("Quanto gastei com peças?", "simples")
+    resultado = Agent3(api_key="teste").run_query("Resuma as compras de peças", "simples")
 
     assert resultado["resposta"] == "Resposta gerada com base nos dados."
     assert len(resultado["fontes"]) == 20
@@ -70,7 +71,7 @@ def test_rag_simples_limita_a_20_ativos_e_monta_prompt(client, gemini):
     assert ids[-1] not in usados                    # inativo fica fora
     assert usados[0] == ids[-2]                      # mais recente primeiro
     prompt = gemini.prompts[0]
-    assert "Pergunta: Quanto gastei com peças\n" in prompt
+    assert "Pergunta: Resuma as compras de peças\n" in prompt
     assert "Despesas (Contas a Pagar): 21 lançamentos ativos" in prompt
     assert gemini.textos_vetorizados == []           # modo simples não usa embeddings
 
@@ -82,7 +83,7 @@ def test_rag_embeddings_recupera_por_similaridade(client, gemini):
 
     agente = Agent3(api_key="teste")
     assert agente.atualizar_indice()["atualizados_agora"] == 3
-    resultado = agente.run_query("Quanto gastei de diesel?", "embeddings")
+    resultado = agente.run_query("Resuma as compras de diesel", "embeddings")
 
     assert resultado["fontes"][0]["id_movimento_contas"] == id_diesel
     assert resultado["fontes"][0]["similaridade"] > resultado["fontes"][1]["similaridade"]
@@ -120,13 +121,14 @@ def test_perguntas_com_e_sem_interrogacao_usam_a_mesma_busca(client, gemini, mod
             assert res.status_code == 200
             dados = res.get_json()
             assert dados["pergunta"] == variante
-            assert dados["resposta"] == "Resposta gerada com base nos dados."
+            direta = pergunta.startswith(("Quanto custou", "Quais notas incluem"))
+            assert (nf in dados["resposta"]) if direta else (dados["resposta"] == "Resposta gerada com base nos dados.")
             fontes = [fonte["numero_nota_fiscal"] for fonte in dados["fontes"]]
             assert nf in fontes
             if modo == "embeddings":
                 assert fontes[0] == nf
-                assert gemini.textos_vetorizados == ([] if "NF " in pergunta else [pergunta])
-            consultas.append((fontes, gemini.prompts[-1]))
+                assert gemini.textos_vetorizados == ([] if direta else [pergunta])
+            consultas.append((fontes, dados["resposta"] if direta else gemini.prompts[-1]))
         assert consultas[0] == consultas[1]
 
 
@@ -217,12 +219,12 @@ def test_indice_parcial_inclui_nota_pendente_por_texto(client, gemini):
     _lancar(client, "2", "Fornecedor", "Adubo NPK")
     gemini.textos_vetorizados.clear()
 
-    resultado = agente.run_query("Quais notas incluem adubo NPK", "embeddings")
+    resultado = agente.run_query("Pesquisar adubo NPK", "embeddings")
 
     assert resultado["busca"] == "semântica e textual"
     assert resultado["indice"]["pendentes"] == 1
     assert resultado["fontes"][0]["numero_nota_fiscal"] == "2"
-    assert gemini.textos_vetorizados == ["Quais notas incluem adubo NPK"]
+    assert gemini.textos_vetorizados == ["Pesquisar adubo NPK"]
 
 
 def test_nf_antiga_limita_contexto_a_nota_referenciada(client, gemini):
@@ -336,10 +338,11 @@ def test_retentativa_em_limite_de_uso_do_gemini(client, gemini, monkeypatch):
     assert resultado["resposta"] == "Resposta gerada com base nos dados." and falhas["n"] == 1
 
 
-def test_limite_de_uso_persistente_vira_mensagem_amigavel(client, gemini, monkeypatch):
+def test_limite_de_uso_nos_embeddings_continua_pela_busca_textual(client, gemini, monkeypatch):
     from google.genai import errors
     monkeypatch.setattr(agent_RAG, "ESPERA_INICIAL", 0)
-    _lancar(client, "1", "Posto", "Diesel")
+    id_diesel = _lancar(client, "1", "Posto", "Diesel")
+    _lancar(client, "2", "Loja", "Rolamento")
     Agent3(api_key="teste").atualizar_indice()
 
     def embed(model, contents, config):
@@ -347,8 +350,10 @@ def test_limite_de_uso_persistente_vira_mensagem_amigavel(client, gemini, monkey
 
     monkeypatch.setattr(gemini, "embed_content", embed)
     res = client.post("/api/rag/consulta", json={"pergunta": "diesel", "modo": "embeddings", "api_key": "teste"})
-    assert res.status_code == 503
-    assert "limite de uso" in res.get_json()["message"]
+    dados = res.get_json()
+    assert res.status_code == 200, dados
+    assert dados["busca"] == "textual"                 # informa o método usado
+    assert dados["fontes"][0]["id_movimento_contas"] == id_diesel
 
 
 def test_fallback_indisponivel_preserva_erro_de_quota(client, gemini, monkeypatch):
@@ -432,3 +437,122 @@ def test_gravacao_agenda_indexacao_em_segundo_plano(client, monkeypatch):
     assert len(chamadas) == 1 and main._indexacao["pendente"]  # já rodando: só marca pendente
     client.get("/api/movimentos")
     assert len(chamadas) == 1                       # leitura não agenda nada
+
+
+@pytest.mark.parametrize("modo", ["simples", "embeddings"])
+def test_consultas_completas_sem_chave(client, monkeypatch, modo):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    for i in range(32):
+        _lancar(client, str(i + 1), "Posto", "Diesel S10", valor=10, data="2026-10-01")
+    _lancar(client, "100", "Cliente", "Diesel S10", valor=42, tipo="Receita", data="2026-10-31")
+    _lancar(client, "200", "Posto", "Diesel S10", data="2026-11-01")
+    agente = Agent3()
+    compras = agente.run_query("Quanto gastei com diesel em outubro de 2026?", modo)
+    assert len(compras["fontes"]) == 32 and "R$ 320,00" in compras["resposta"]
+    vendas = agente.run_query("Quanto vendi de diesel em outubro de 2026", modo)
+    assert len(vendas["fontes"]) == 1 and "R$ 42,00" in vendas["resposta"]
+    assert len(agente.run_query("Quais notas incluem diesel S10?", modo)["fontes"]) == 34
+    assert "R$ 42,00" in agente.run_query("Qual o total da NF 000.100?", modo)["resposta"]
+
+
+def test_detalhes_danfe_sobrevivem_ate_consulta(client, nota_fiscal):
+    nota_fiscal["itens"] = [
+        {"descricao": "ROLAMENTO 6205", "quantidade": 2, "valorUnitario": 50.25, "valorTotal": 100.50},
+        {"descricao": "BUCHA"},
+    ]
+    assert client.post("/api/confirmar-lancamento", json={"dados": nota_fiscal}).status_code == 200
+    agente = Agent3()
+    preco = agente.run_query("Quanto custou o rolamento da NF 84682?")["resposta"]
+    assert "50,25" in preco and "R$ 100,50" in preco
+    mensal = agente.run_query("Quanto gastei com rolamento em setembro de 2025")["resposta"]
+    assert "R$ 100,50" in mensal and "R$ 350,00" in mensal
+    assert "indisponível" in agente.run_query("Quanto custou a bucha da NF 84682")["resposta"]
+
+
+def test_indice_retoma_do_lote_que_falhou(client, gemini, monkeypatch):
+    monkeypatch.setattr(agent_RAG, "LOTE_EMBEDDING", 1)
+    for nf in ("1", "2", "3"):
+        _lancar(client, nf, "Posto", "Diesel")
+    agente = Agent3(api_key="teste")
+    embed = agente._embed
+    chamadas = []
+
+    def falhar_no_segundo(textos, tipo):
+        chamadas.extend(textos)
+        if len(chamadas) == 2:
+            raise agent_RAG.ErroConsultaRAG("Quota", 503)
+        return embed(textos, tipo)
+
+    monkeypatch.setattr(agente, "_embed", falhar_no_segundo)
+    with pytest.raises(agent_RAG.ErroConsultaRAG):
+        agente.atualizar_indice()
+    assert SessionLocal().query(RagEmbedding).count() == 1
+    monkeypatch.setattr(agente, "_embed", embed)
+    gemini.textos_vetorizados.clear()
+    assert agente.atualizar_indice()["atualizados_agora"] == 2
+    assert chamadas[0] not in gemini.textos_vetorizados
+
+
+def test_busca_textual_apos_timeout_de_embedding(client, gemini, monkeypatch):
+    _lancar(client, "1", "Oficina", "Correia dentada")
+    agente = Agent3(api_key="teste")
+    agente.atualizar_indice()
+
+    def timeout(*args):
+        raise agent_RAG.ErroConsultaRAG("Timeout", 504)
+
+    monkeypatch.setattr(agente, "_embed", timeout)
+    resposta = agente.run_query("Pesquisar correia", "embeddings")
+    assert resposta["busca"] == "textual" and resposta["fontes"][0]["numero_nota_fiscal"] == "1"
+
+
+@pytest.mark.parametrize("pergunta, esperado", [
+    ("Quanto gastei com adubo em fevereiro/2026", ("Despesa", "adubo", date(2026, 2, 1), date(2026, 2, 28))),
+    ("Quanto gastei com adubo no mês de fevereiro de 2026", ("Despesa", "adubo", date(2026, 2, 1), date(2026, 2, 28))),
+    ("Quanto gastei com adubo em fev de 2026", ("Despesa", "adubo", date(2026, 2, 1), date(2026, 2, 28))),
+    ("Quanto gastei em 10/2026", ("Despesa", None, date(2026, 10, 1), date(2026, 10, 31))),
+    ("Quanto gastei com adubo em 2026", ("Despesa", "adubo", date(2026, 1, 1), date(2026, 12, 31))),
+    ("Quanto recebi com arrendamento em abril de 2026", ("Receita", "arrendamento", date(2026, 4, 1), date(2026, 4, 30))),
+    ("Quanto vendi de soja", ("Receita", "soja", None, None)),
+    ("Quanto gastei com sementes de soja", ("Despesa", "sementes de soja", None, None)),
+])
+def test_interpreta_variacoes_de_pergunta_de_total(pergunta, esperado):
+    r = agent_RAG.interpretar_pergunta_total(pergunta, hoje=date(2026, 11, 30))
+    assert (r["tipo"], r["produto"], r["inicio"], r["fim"]) == esperado
+
+
+@pytest.mark.parametrize("pergunta", ["Quanto gastei por fornecedor", "Qual fornecedor mais recebeu", "Resuma as compras"])
+def test_perguntas_agrupadas_ou_abertas_seguem_para_o_gemini(pergunta):
+    assert agent_RAG.interpretar_pergunta_total(pergunta) is None
+
+
+def test_totais_por_periodo_somam_todas_as_notas_sem_chave(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    for i in range(35):
+        _lancar(client, f"{100 + i}", "Posto", "Diesel S10", valor=10, data=f"2026-{(i % 12) + 1:02d}-05")
+    _lancar(client, "900", "Posto", "Diesel S10", valor=999, data="2025-06-05")      # fora do ano
+    _lancar(client, "800", "Cliente", "Diesel S10", valor=777, tipo="Receita", data="2026-06-05")
+    agente = Agent3()
+    ano = agente.run_query("Quanto gastei com diesel em 2026?")
+    assert len(ano["fontes"]) == 35 and "R$ 350,00" in ano["resposta"] and ano["busca"] == "produto e ano de emissão"
+    mes = agente.run_query("Quanto gastei em junho/2026")
+    assert len(mes["fontes"]) == 3 and "R$ 30,00" in mes["resposta"] and mes["busca"] == "mês de emissão"
+    tudo = agente.run_query("Quanto gastei com diesel")
+    assert len(tudo["fontes"]) == 36 and "R$ 1.349,00" in tudo["resposta"]
+
+
+def test_parcelas_vencidas_e_por_vencimento_sem_chave(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _lancar(client, "1", "Posto", "Diesel", valor=100, data="2020-01-10")          # vence em 2020: vencida
+    _lancar(client, "2", "Cliente", "Soja", valor=200, tipo="Receita", data="2020-01-10")
+    futura = (date.today().replace(day=1) + timedelta(days=62)).replace(day=10)
+    _lancar(client, "3", "Posto", "Diesel", valor=50, data=futura.isoformat())
+    agente = Agent3()
+    pagar = agente.run_query("Quais contas a pagar estão vencidas?")
+    assert pagar["busca"] == "parcelas vencidas" and "R$ 100,00" in pagar["resposta"] and len(pagar["fontes"]) == 1
+    todas = agente.run_query("Tenho boletos atrasados?")
+    assert "Subtotal contas a pagar: R$ 100,00" in todas["resposta"]
+    assert "Subtotal contas a receber: R$ 200,00" in todas["resposta"]
+    mes = f"{agent_RAG.MESES[futura.month - 1]} de {futura.year}"
+    vencimento = agente.run_query(f"Quais contas vencem em {mes}?")
+    assert vencimento["busca"] == "parcelas em aberto por vencimento" and len(vencimento["fontes"]) == 1

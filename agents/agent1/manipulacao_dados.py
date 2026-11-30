@@ -37,6 +37,13 @@ class ClassificacaoDespesa(BaseModel):
         None, description="Breve justificativa baseada nos produtos da nota fiscal"
     )
 
+class ItemExtraido(BaseModel):
+    descricao: str
+    quantidade: Optional[float] = None
+    valorUnitario: Optional[float] = None
+    valorTotal: Optional[float] = None
+
+
 class NotaFiscalExtraida(BaseModel):
     numeroNotaFiscal: Optional[str] = Field(None, description="Número da Nota Fiscal (ex: 000.084.682)")
     dataEmissao: Optional[str] = Field(None, description="Data de emissão (ex: 2025-09-19 ou 19/09/2025)")
@@ -46,6 +53,7 @@ class NotaFiscalExtraida(BaseModel):
         default_factory=list,
         description="Lista textual com a descrição de cada produto/serviço (sem criar entidade de produtos)"
     )
+    itens: List[ItemExtraido] = Field(default_factory=list)
     quantidadeParcelas: int = Field(
         1, description="Quantidade total de parcelas (neste momento 1, com estrutura para mais)"
     )
@@ -80,7 +88,7 @@ REGRAS OBRIGATÓRIAS DE EXTRAÇÃO:
    - cpf: CPF ou CNPJ do faturado/destinatário.
 3. Número da Nota Fiscal: Número da NF-e / DANFE (ex: 000.084.682).
 4. Data de Emissão: Data em que a nota fiscal foi emitida.
-5. Descrição dos produtos: Lista contendo APENAS a descrição textual de cada item constante na nota fiscal (NÃO crie uma entidade separada de produtos).
+5. Descrição dos produtos: Lista contendo APENAS a descrição textual de cada item constante na nota fiscal. Para cada linha, copie em itens a mesma descrição, quantidade, valor unitário e total do item. Deixe nulo cada valor ausente ou ilegível. Nunca distribua o total da nota entre os itens.
 6. Quantidade de Parcelas: Quantidade total de parcelas encontradas no quadro de Fatura / Duplicatas (ex: 1).
 7. Data de Vencimento: Data de vencimento principal constante na fatura/duplicata da nota fiscal.
 8. Parcelas: Lista contendo cada parcela com seu número identificador, data de vencimento e valor nominal.
