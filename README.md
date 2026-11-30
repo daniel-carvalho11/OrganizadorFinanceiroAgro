@@ -83,6 +83,13 @@ Modos de busca:
 
 A chave do Gemini vem da tela (a mesma salva na aba de extração) ou da `GEMINI_API_KEY` do `.env`.
 
+Limites do plano gratuito do Gemini (medidos em 30/11/2026):
+- Embeddings: 100 textos por minuto. A indexação envia lotes de 20 e espaça os lotes (variável
+  `RAG_EMBEDDINGS_POR_MINUTO`, padrão 80); se ainda receber 429, espera o tempo pedido e retoma de onde parou.
+- Geração: `gemini-3.5-flash` e `gemini-3.6-flash` aceitam 20 pedidos por dia cada. Quando a cota acaba,
+  o modelo é pulado por 1 hora e a resposta vem do `gemini-3.5-flash-lite`, sem esperas.
+- Totais, períodos, parcelas e consultas por NF são calculados no banco e não gastam cota.
+
 Robustez e qualidade da busca:
 - **Seleção dinâmica:** no modo Embeddings entram todos os lançamentos próximos do mais parecido
   (mínimo 10, máximo 30), para que perguntas com muitas notas do mesmo assunto não fiquem cortadas.
