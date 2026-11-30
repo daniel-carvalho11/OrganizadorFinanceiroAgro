@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, func, text
+from sqlalchemy import create_engine, event, func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker, scoped_session
 from models import Base, Classificacao
@@ -24,6 +24,14 @@ engine = create_engine(
     connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
     pool_pre_ping=True  # descarta conexões derrubadas pelo servidor (comum em bancos gerenciados)
 )
+
+
+if engine.dialect.name == "sqlite":
+    from servico_persistencia import normalizar_numero_nf
+
+    @event.listens_for(engine, "connect")
+    def registrar_normalizacao_nf(conexao, _):
+        conexao.create_function("numero_nf_normalizado", 1, normalizar_numero_nf, deterministic=True)
 
 
 def descrever_banco() -> str:

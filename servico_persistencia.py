@@ -4,7 +4,7 @@ from datetime import datetime, date, timedelta
 from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy import func, or_, and_
 from sqlalchemy.orm import Session
-from models import Pessoa, MovimentoContas, Parcela, Classificacao, MovimentoHasClassificacao
+from models import ItemNota, Pessoa, MovimentoContas, Parcela, Classificacao, MovimentoHasClassificacao
 
 def parse_data(data_str: Optional[str]):
     """Converte string de data (YYYY-MM-DD ou DD/MM/YYYY) em objeto date."""
@@ -206,6 +206,13 @@ def salvar_nota_fiscal(
         id_pessoa_emitente=emitente.id_pessoa,
         id_pessoa_destinatario=destinatario.id_pessoa
     )
+    for item in dados_json.get("itens") or []:
+        movimento.itens.append(ItemNota(
+            descricao=item["descricao"], quantidade=item.get("quantidade"),
+            valor_unitario=item.get("valorUnitario"), valor_total=item.get("valorTotal"),
+        ))
+    if movimento.itens and not movimento.descricao_produtos:
+        movimento.descricao_produtos = "\n".join(item.descricao for item in movimento.itens)
     db.add(movimento)
     db.flush()
 

@@ -441,7 +441,8 @@ class Agent2:
                 movimento.data_emissao = parse_data(dados["data_emissao"])
             if "valor_total" in dados:
                 movimento.valor_total = float(dados["valor_total"] or 0.0)
-            if "descricao_produtos" in dados:
+            if "descricao_produtos" in dados and dados["descricao_produtos"] != movimento.descricao_produtos:
+                movimento.itens.clear()
                 movimento.descricao_produtos = dados["descricao_produtos"]
             if "tipo" in dados and dados["tipo"] in ("Despesa", "Receita"):
                 movimento.tipo = dados["tipo"]

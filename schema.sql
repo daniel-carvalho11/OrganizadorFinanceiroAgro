@@ -27,6 +27,16 @@ CREATE TABLE IF NOT EXISTS movimento_contas (
     id_pessoa_destinatario INT NOT NULL REFERENCES pessoas(id_pessoa) ON DELETE RESTRICT
 );
 
+CREATE TABLE IF NOT EXISTS itens_nota (
+    id SERIAL PRIMARY KEY,
+    id_movimento_contas INT NOT NULL REFERENCES movimento_contas(id_movimento_contas) ON DELETE CASCADE,
+    descricao TEXT NOT NULL,
+    quantidade NUMERIC(16,4),
+    valor_unitario NUMERIC(18,10),
+    valor_total NUMERIC(14,2)
+);
+CREATE INDEX IF NOT EXISTS ix_itens_nota_id_movimento_contas ON itens_nota(id_movimento_contas);
+
 -- 3. TABELA: parcelas (Controle de Prazos e Pagamentos por Lançamento)
 CREATE TABLE IF NOT EXISTS parcelas (
     id_parcela SERIAL PRIMARY KEY,
