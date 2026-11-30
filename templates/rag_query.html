@@ -111,13 +111,17 @@
             if (dados.indice) {
                 meta += etiqueta(`Índice vetorial: ${dados.indice.total_indexados} lançamentos`, 'bg-emerald-50 text-emerald-700');
                 if (dados.indice.atualizados_agora) meta += etiqueta(`${dados.indice.atualizados_agora} vetorizados agora`, 'bg-amber-50 text-amber-700');
+                if (dados.indice.pendentes) meta += etiqueta('Índice com atualização pendente', 'bg-amber-50 text-amber-700');
+            }
+            if (dados.busca === 'textual' && dados.modo === 'embeddings') {
+                meta += etiqueta('Resultado por busca textual', 'bg-amber-50 text-amber-700');
             }
             $('ragMeta').innerHTML = meta;
             $('ragPerguntaEco').textContent = dados.pergunta;
             $('ragResposta').innerHTML = formatarResposta(dados.resposta);
 
             $('ragColSimilaridade').classList.toggle('hidden', !embeddings);
-            $('ragQtdFontes').textContent = `${dados.fontes.length} lançamento(s) enviados ao modelo`;
+            $('ragQtdFontes').textContent = `${dados.fontes.length} lançamento(s) consultados`;
             $('ragFontes').innerHTML = dados.fontes.length ? dados.fontes.map(f => `
                 <tr class="hover:bg-slate-50">
                     <td class="px-4 py-2 font-mono font-semibold text-slate-700">#${esc(f.id_movimento_contas)}</td>
@@ -158,7 +162,8 @@
                 const resp = await fetch('/api/rag/consulta', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ pergunta, modo, api_key: apiKey })
+                    body: JSON.stringify({ pergunta, modo, api_key: apiKey }),
+                    signal: AbortSignal.timeout(45000)
                 });
                 let dados;
                 try { dados = await resp.json(); } catch (e) { throw new Error(`Erro ${resp.status} no servidor ao consultar o RAG.`); }
@@ -166,7 +171,8 @@
                 exibirResultado(dados);
             } catch (err) {
                 console.error('Consulta RAG:', err);
-                mostrarErro(err.message === 'Failed to fetch' ? 'Não foi possível conectar ao servidor.' : err.message);
+                const mensagem = err.name === 'TimeoutError' ? 'A consulta ultrapassou o tempo de espera. Tente novamente.' : err.message;
+                mostrarErro(mensagem === 'Failed to fetch' ? 'Não foi possível conectar ao servidor.' : mensagem);
             } finally {
                 clearInterval(temporizador);
                 $('ragCarregando').classList.add('hidden');

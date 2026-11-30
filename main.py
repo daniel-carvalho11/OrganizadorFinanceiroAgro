@@ -1,6 +1,9 @@
+import logging
 import os
 import subprocess
 import threading
+from time import monotonic
+from uuid import uuid4
 from dotenv import load_dotenv
 from flask import Flask, request, jsonify, render_template
 
@@ -17,6 +20,7 @@ import servico_relatorios
 
 app = Flask(__name__)
 app.json.sort_keys = False
+app.logger.setLevel(logging.INFO)
 
 # Inicializa o banco de dados relacional e popula categorias se necessário
 try:
@@ -30,16 +34,16 @@ agent2 = Agent2()
 # Índice vetorial do RAG em segundo plano
 # Depois de gravar/alterar lançamentos, vetoriza as notas novas fora da requisição,
 # para que a pesquisa com embeddings não precise fazer isso (e não estoure o tempo).
-# Requer GEMINI_API_KEY no ambiente; sem ela, o índice é atualizado na própria pesquisa.
+# Cargas diretas são detectadas pela pesquisa e atualizadas fora da requisição.
 # =====================================================================
 ROTAS_QUE_ALTERAM_LANCAMENTOS = ("/api/movimentos", "/api/confirmar-lancamento", "/api/parcelas", "/api/pessoas", "/api/classificacoes")
 _indexacao = {"trava": threading.Lock(), "rodando": False, "pendente": False}
 
 
-def _indexar_em_segundo_plano():
+def _indexar_em_segundo_plano(api_key=None):
     while True:
         try:
-            info = Agent3().atualizar_indice()
+            info = Agent3(api_key=os.getenv("GEMINI_API_KEY") or api_key).atualizar_indice()
             if info.get("atualizados_agora") or info.get("removidos_agora"):
                 app.logger.info("Índice RAG atualizado em segundo plano: %s", info)
         except Exception:
@@ -53,21 +57,29 @@ def _indexar_em_segundo_plano():
             _indexacao["pendente"] = False  # houve nova gravação durante a indexação: roda de novo
 
 
+def _agendar_atualizacao_indice(api_key=None, houve_gravacao=False):
+    if app.config.get("TESTING") or not (os.getenv("GEMINI_API_KEY") or api_key):
+        return
+    with _indexacao["trava"]:
+        if _indexacao["rodando"]:
+            _indexacao["pendente"] |= houve_gravacao
+        else:
+            _indexacao["rodando"] = True
+            try:
+                threading.Thread(target=_indexar_em_segundo_plano, args=(api_key,), daemon=True).start()
+            except RuntimeError:
+                _indexacao["rodando"] = False
+                app.logger.exception("Falha ao iniciar a atualização em segundo plano do índice RAG")
+
+
 @app.after_request
 def agendar_indexacao_rag(resposta):
     if (
         request.method in ("POST", "PUT", "PATCH")
         and request.path.startswith(ROTAS_QUE_ALTERAM_LANCAMENTOS)
         and resposta.status_code < 400
-        and os.getenv("GEMINI_API_KEY")
-        and not app.config.get("TESTING")
     ):
-        with _indexacao["trava"]:
-            if _indexacao["rodando"]:
-                _indexacao["pendente"] = True
-            else:
-                _indexacao["rodando"] = True
-                threading.Thread(target=_indexar_em_segundo_plano, daemon=True).start()
+        _agendar_atualizacao_indice(houve_gravacao=True)
     return resposta
 
 def get_deploy_info():
@@ -330,23 +342,39 @@ def rag_query():
     recupera os lançamentos do banco, injeta no prompt e o Gemini gera a resposta.
     Corpo JSON: pergunta, modo ('simples' ou 'embeddings') e api_key (opcional se houver no .env).
     """
-    req_data = request.get_json(silent=True) or {}
+    req_data = request.get_json(silent=True)
+    if not isinstance(req_data, dict):
+        return jsonify({"status": "error", "message": "Envie um objeto JSON com os dados da consulta."}), 400
+    if any(req_data.get(campo) is not None and not isinstance(req_data[campo], str)
+           for campo in ("pergunta", "modo", "api_key")):
+        return jsonify({"status": "error", "message": "Pergunta, modo e chave do Gemini devem ser textos."}), 400
     pergunta = (req_data.get("pergunta") or "").strip()
     modo = (req_data.get("modo") or "simples").strip().lower()
     api_key = (req_data.get("api_key") or "").strip() or None
 
+    consulta_id = uuid4().hex[:12]
+    inicio = monotonic()
+    app.logger.info("RAG iniciado id=%s modo=%s", consulta_id, modo)
     try:
         resultado = Agent3(api_key=api_key).run_query(pergunta, modo)
+        if resultado.get("indice", {}).get("pendentes"):
+            _agendar_atualizacao_indice(api_key)
         return jsonify({"status": "success", **resultado})
     except ValueError as ve:
         return jsonify({"status": "error", "message": str(ve)}), 400
-    except Exception as e:
-        app.logger.exception("Falha na consulta RAG (modo=%s)", modo)
-        erro_original = str(e.__cause__ or e)
-        if "API_KEY_INVALID" in erro_original or "API key not valid" in erro_original:
-            return jsonify({"status": "error", "message": "Chave do Gemini inválida. Confira a GEMINI_API_KEY informada."}), 400
-        mensagem = str(e) if isinstance(e, ErroConsultaRAG) else "Falha interna na consulta RAG."
-        return jsonify({"status": "error", "message": mensagem}), 500
+    except ErroConsultaRAG as erro:
+        causa = erro.__cause__ or erro
+        if erro.status_http == 500:
+            app.logger.exception("Falha interna na consulta RAG (id=%s modo=%s)", consulta_id, modo)
+        else:
+            app.logger.warning("Falha na consulta RAG (id=%s modo=%s HTTP=%s erro=%s código=%s)",
+                               consulta_id, modo, erro.status_http, type(causa).__name__, getattr(causa, "code", None))
+        return jsonify({"status": "error", "message": str(erro)}), erro.status_http
+    except Exception:
+        app.logger.exception("Falha interna na consulta RAG (id=%s modo=%s)", consulta_id, modo)
+        return jsonify({"status": "error", "message": "Falha interna na consulta RAG."}), 500
+    finally:
+        app.logger.info("RAG finalizado id=%s tempo_ms=%d", consulta_id, (monotonic() - inicio) * 1000)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))

@@ -70,11 +70,16 @@ elabora a resposta usando apenas os dados do banco. Fluxo:
 | `templates/rag_query.html` | Painel de resposta e lógica da pesquisa com IA (incluído na tela principal do `index.html`) |
 
 Modos de busca:
-- **RAG Simples**: envia ao modelo os 20 lançamentos ativos mais recentes.
+- **RAG Simples**: prioriza correspondências em produtos e contrapartes, com até 20 lançamentos.
+  Se não houver correspondência textual, usa os lançamentos ativos mais recentes.
 - **RAG com Embeddings**: cada lançamento é vetorizado com `gemini-embedding-001` e guardado na tabela
-  `rag_embeddings` (índice vetorial). A pergunta também é vetorizada e os 10 lançamentos mais próximos
-  (similaridade de cosseno) formam o contexto. O índice é atualizado sozinho a cada consulta: só os
-  lançamentos novos ou alterados são vetorizados de novo, e os excluídos saem do índice.
+  `rag_embeddings` (índice vetorial). A consulta usa os vetores válidos e complementa com busca
+  textual para notas pendentes. Se o índice estiver vazio, responde por busca textual.
+  A atualização ocorre em segundo plano após alterações pela API ou quando uma consulta detecta
+  notas pendentes, inclusive depois de importações diretas no banco.
+- Nos dois modos, perguntas com número de NF usam o número normalizado para selecionar a nota.
+  As chamadas ao Gemini compartilham um orçamento de 35 segundos por consulta e o navegador
+  limita a espera a 45 segundos. Nos logs, `RAG iniciado` e `RAG finalizado` compartilham o ID da consulta.
 
 A chave do Gemini vem da tela (a mesma salva na aba de extração) ou da `GEMINI_API_KEY` do `.env`.
 
