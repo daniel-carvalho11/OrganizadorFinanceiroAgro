@@ -53,7 +53,11 @@ LIMITE_REGISTROS = 20   # RAG simples: limita o contexto para manter o desempenh
 MIN_K = 10
 MAX_K = 30
 MARGEM_SIMILARIDADE = 0.03
-LOTE_EMBEDDING = 50     # textos enviados por chamada à API de embeddings
+LOTE_EMBEDDING = 20     # textos enviados por chamada à API de embeddings
+# No plano gratuito, cada texto conta como uma requisição de embedding (limite de 100 por minuto).
+# A indexação em segundo plano espaça os lotes para ficar abaixo desse limite.
+EMBEDDINGS_POR_MINUTO = int(os.getenv("RAG_EMBEDDINGS_POR_MINUTO", "80"))
+ESPERA_MAXIMA_COTA = 65.0  # segundos que a indexação (sem prazo de usuário) aceita esperar num 429
 LIMITE_LINHAS_PARCELAS = 40  # parcelas listadas por grupo; o subtotal sempre soma todas
 LIMITE_PESSOAS = 15     # fornecedores/clientes listados nos totais por pessoa
 
@@ -108,8 +112,26 @@ def _classificar_erro_gemini(erro: Exception, etapa: str) -> ErroConsultaRAG:
     return ErroConsultaRAG(etapa)
 
 
+def _espera_sugerida(erro) -> Optional[float]:
+    """Tempo que o Gemini pede para esperar num 429 ("Please retry in 5.9s" / RetryInfo)."""
+    achado = re.search(r"retry in ([\d.]+)\s*s", str(erro), re.I) or re.search(r"'retryDelay': '([\d.]+)s'", str(erro))
+    return float(achado[1]) if achado else None
+
+
+def _cota_diaria(erro) -> bool:
+    """429 de cota DIÁRIA (ex.: 20 pedidos/dia por modelo no plano gratuito): não adianta repetir."""
+    return isinstance(erro, genai_errors.APIError) and erro.code == 429 and "PerDay" in str(erro)
+
+
+# Modelos com cota esgotada: {(chave, modelo): instante até o qual são pulados}
+_MODELOS_ESGOTADOS: Dict[Tuple[str, str], float] = {}
+PAUSA_COTA_DIARIA = 3600.0   # testa o modelo de novo após 1 hora
+PAUSA_COTA_MINUTO = 60.0
+
+
 def _com_retentativa(chamada, tentativas: int = TENTATIVAS_GEMINI, prazo=None):
-    """Executa a chamada ao Gemini repetindo em falhas passageiras (429/5xx/timeout)."""
+    """Executa a chamada ao Gemini repetindo em falhas passageiras (429/5xx/timeout).
+    Sem prazo (indexação em segundo plano), respeita a espera pedida pelo Gemini no 429."""
     for tentativa in range(tentativas):
         restante = TIMEOUT_GEMINI_MS if prazo is None else int((prazo - time.monotonic()) * 1000)
         if restante <= 0:
@@ -117,9 +139,12 @@ def _com_retentativa(chamada, tentativas: int = TENTATIVAS_GEMINI, prazo=None):
         try:
             return chamada(min(restante, TIMEOUT_GEMINI_MS))
         except Exception as erro:
-            if tentativa == tentativas - 1 or not _erro_temporario(erro):
+            if tentativa == tentativas - 1 or not _erro_temporario(erro) or _cota_diaria(erro):
                 raise
             espera = ESPERA_INICIAL * (2 ** tentativa)
+            sugerida = _espera_sugerida(erro)
+            if sugerida and prazo is None:
+                espera = min(max(espera, sugerida + 1), ESPERA_MAXIMA_COTA)
             if prazo is not None and time.monotonic() + espera >= prazo:
                 raise
             time.sleep(espera)
@@ -253,6 +278,72 @@ def interpretar_pergunta_parcelas(consulta, hoje=None):
             "periodo": periodo[2] if periodo else None}
 
 
+# Período em qualquer ponto da frase ("no mês de outubro e quanto recebi", "compras de outubro").
+# Abreviações (out, set...) só valem seguidas do ano, para não confundir com palavras comuns.
+_MESES_COMPLETOS = "|".join(MESES + ["marco"])
+PERIODO_QUALQUER = re.compile(
+    rf"\b(?:(?P<mes>{_MESES_COMPLETOS})(?:\s*(?:de|/|-)\s*(?P<ano>[12]\d{{3}}))?"
+    rf"|(?P<abrev>jan|fev|mar|abr|mai|jun|jul|ago|set|out|nov|dez)\s*(?:de|/|-)\s*(?P<ano_abrev>[12]\d{{3}})"
+    r"|(?P<mes_num>0?[1-9]|1[0-2])\s*/\s*(?P<ano_num>[12]\d{3})"
+    r"|(?:em|de|no\s+ano\s+de|durante)\s+(?P<ano_so>[12]\d{3}))\b",
+    re.I,
+)
+TERMOS_DESPESA = {"gastei", "gasto", "gastos", "comprei", "compra", "compras", "paguei", "despesa", "despesas", "pagar"}
+TERMOS_RECEITA = {"recebi", "vendi", "venda", "vendas", "receita", "receitas", "faturei", "faturamento", "ganhei", "receber"}
+TERMOS_RESUMO = {"saldo", "resumo", "balanco", "resultado", "lucro", "prejuizo", "movimentacao", "movimentacoes"}
+
+
+def extrair_periodo(consulta, hoje=None):
+    """Período de emissão citado em qualquer parte da pergunta: (início, fim, rótulo) ou None.
+    Mês sem ano usa o ano atual, ou o anterior se o mês ainda não chegou."""
+    hoje = hoje or date.today()
+    m = PERIODO_QUALQUER.search(consulta)
+    if not m:
+        return None
+    if m["ano_so"]:
+        ano = int(m["ano_so"])
+        return date(ano, 1, 1), date(ano, 12, 31), f"em {ano}"
+    if m["mes_num"]:
+        mes, ano = int(m["mes_num"]), int(m["ano_num"])
+    else:
+        mes = _mes_numero(m["mes"] or m["abrev"])
+        ano_txt = m["ano"] or m["ano_abrev"]
+        ano = int(ano_txt) if ano_txt else (hoje.year if mes <= hoje.month else hoje.year - 1)
+    inicio = date(ano, mes, 1)
+    return inicio, inicio.replace(day=monthrange(ano, mes)[1]), f"em {MESES[mes - 1]} de {ano}"
+
+
+def interpretar_pergunta_periodo(consulta, hoje=None):
+    """Compras e/ou vendas de um período ("quanto gastei em outubro e quanto recebi", "saldo de agosto")."""
+    periodo = extrair_periodo(consulta, hoje)
+    if not periodo:
+        return None
+    termos = _termos(consulta)
+    tipos = []
+    if termos & TERMOS_DESPESA:
+        tipos.append("Despesa")
+    if termos & TERMOS_RECEITA:
+        tipos.append("Receita")
+    if termos & TERMOS_RESUMO or len(tipos) == 2:
+        tipos = ["Despesa", "Receita"]
+    if not tipos:
+        return None
+    return {"inicio": periodo[0], "fim": periodo[1], "periodo": periodo[2], "tipos": tipos}
+
+
+# Sinônimos usados na busca textual (o modo Embeddings já entende essas relações pelo significado).
+_GRUPOS_SINONIMOS = (
+    {"gado", "rebanho", "boi", "bois", "vaca", "vacas", "bovino", "bovinos", "bezerro", "bezerros", "novilha",
+     "novilhas", "nelore", "mineral", "suplemento", "racao", "vacina", "vermifugo"},
+    {"epi", "epis", "protecao", "seguranca", "oculos", "botina", "luva", "luvas", "protetor", "auricular", "mascara"},
+    {"combustivel", "combustiveis", "diesel", "gasolina", "arla", "abastecimento"},
+    {"adubo", "adubos", "fertilizante", "fertilizantes", "npk", "ureia", "potassio", "calcario", "gesso"},
+    {"irrigacao", "gotejamento", "mangueira", "aspersor", "valvula"},
+    {"cerca", "cercas", "mourao", "arame", "isolador", "grampo"},
+)
+SINONIMOS = {palavra: grupo - {palavra} for grupo in _GRUPOS_SINONIMOS for palavra in grupo}
+
+
 def _menciona_produto(descricao, produto):
     termos = _termos(produto) - {"o", "a", "os", "as", "de", "do", "da", "para"}
     palavras = _termos(descricao or "")
@@ -288,8 +379,9 @@ Formato da resposta:
 
 
 def _moeda(valor) -> str:
-    texto = f"{float(valor or 0):,.2f}"
-    return "R$ " + texto.replace(",", "X").replace(".", ",").replace("X", ".")
+    numero = float(valor or 0)
+    texto = f"{abs(numero):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return ("-R$ " if numero < 0 else "R$ ") + texto
 
 
 def _data(valor) -> str:
@@ -347,9 +439,10 @@ class Agent3:
         mensal = interpretar_pergunta_total(consulta)
         lista = None if mensal else LISTA_PRODUTO.fullmatch(consulta)
         parcelas = None if (mensal or lista) else interpretar_pergunta_parcelas(consulta)
+        resumo_periodo = None if (mensal or lista or parcelas) else interpretar_pergunta_periodo(consulta)
         preco = PRECO_ITEM.fullmatch(consulta)
         total_nf = PADRAO_TOTAL_NF.fullmatch(consulta)
-        if not self.client and not any((mensal, lista, preco, total_nf, parcelas)):
+        if not self.client and not any((mensal, lista, preco, total_nf, parcelas, resumo_periodo)):
             raise ValueError("Chave GEMINI_API_KEY não configurada no ambiente ou na tela.")
 
         session = self._get_session()
@@ -357,7 +450,7 @@ class Agent3:
         prazo = inicio + PRAZO_CONSULTA_S
         etapa = "consulta de lançamentos no banco"
         try:
-            if (mensal or lista or parcelas) and session.query(MovimentoContas.id_movimento_contas).filter(
+            if (mensal or lista or parcelas or resumo_periodo) and session.query(MovimentoContas.id_movimento_contas).filter(
                     MovimentoContas.status == "ativo").first() is None:
                 return self._resultado(query, modo, "Não há lançamentos ativos no banco de dados para responder a essa pergunta.",
                                        None, [], None)
@@ -365,6 +458,8 @@ class Agent3:
                 return self._consultar_produto(query, modo, session, mensal, lista)
             if parcelas:
                 return self._consultar_parcelas(query, modo, session, parcelas)
+            if resumo_periodo:
+                return self._consultar_periodo(query, modo, session, resumo_periodo)
             info_indice = None
             numeros = {normalizar_numero_nf(nf) for nf in PADRAO_NF.findall(consulta)} - {""}
             if numeros or total_nf or preco:
@@ -380,6 +475,23 @@ class Agent3:
                 registros, info_indice = self._retrieve_data_embeddings(consulta, session, prazo)
             else:
                 registros = self._retrieve_data(consulta, session)
+
+            periodo = None if (numeros or total_nf or preco) else extrair_periodo(consulta)
+            if periodo:
+                # Pergunta com período: o Gemini só recebe notas emitidas nele (as mais relevantes primeiro).
+                inicio_p, fim_p, rotulo_p = periodo
+                no_periodo = [r for r in registros if r["movimento"].data_emissao
+                              and inicio_p <= r["movimento"].data_emissao <= fim_p]
+                ids = {r["movimento"].id_movimento_contas for r in no_periodo}
+                extras = (self._consulta_ativos(session)
+                          .filter(MovimentoContas.data_emissao.between(inicio_p, fim_p))
+                          .order_by(MovimentoContas.data_emissao).all())
+                no_periodo += [{"movimento": m, "texto": self._texto_movimento(m)}
+                               for m in extras if m.id_movimento_contas not in ids]
+                registros = no_periodo[:MAX_K]
+                if not registros:
+                    return self._resultado(query, modo, f"Não há lançamentos ativos emitidos {rotulo_p}.",
+                                           None, [], info_indice)
 
             if not registros:
                 mensagem = ("Nenhuma nota fiscal ativa foi encontrada com o número informado." if numeros or total_nf or preco else
@@ -493,6 +605,55 @@ class Agent3:
             resultado["busca"] = "produto"
         return resultado
 
+    def _consultar_periodo(self, query, modo, session, filtro):
+        """Compras e/ou vendas emitidas no período, com totais por categoria e saldo, calculados no banco."""
+        notas = (
+            self._consulta_ativos(session)
+            .filter(MovimentoContas.tipo.in_(filtro["tipos"]),
+                    MovimentoContas.data_emissao.between(filtro["inicio"], filtro["fim"]))
+            .order_by(MovimentoContas.data_emissao, MovimentoContas.id_movimento_contas)
+            .all()
+        )
+        totais = {}
+        linhas = []
+        for tipo, titulo in (("Despesa", "Compras (Contas a Pagar)"), ("Receita", "Vendas (Contas a Receber)")):
+            if tipo not in filtro["tipos"]:
+                continue
+            grupo = [m for m in notas if m.tipo == tipo]
+            totais[tipo] = sum(float(m.valor_total or 0) for m in grupo)
+            linhas.append(f"\n**{titulo}**: {len(grupo)} nota(s), total {_moeda(totais[tipo])}.")
+            if grupo:
+                linhas.append("Por categoria:")
+            por_categoria = {}
+            for m in grupo:
+                for c in m.classificacoes_associadas:
+                    if c.classificacao:
+                        por_categoria[c.classificacao.descricao] = por_categoria.get(c.classificacao.descricao, 0.0) + float(m.valor_total or 0)
+            linhas.extend(f"- {cat}: {_moeda(v)}" for cat, v in sorted(por_categoria.items(), key=lambda x: -x[1]))
+            if grupo:
+                linhas.append("Notas:")
+            linhas.extend(
+                f"- NF {m.numero_nota_fiscal or 'sem número'} (lançamento #{m.id_movimento_contas}), "
+                f"{_nome_pessoa(m.emitente)}, {_data(m.data_emissao)}, {_moeda(m.valor_total)}."
+                for m in grupo[:LIMITE_LINHAS_PARCELAS]
+            )
+            if len(grupo) > LIMITE_LINHAS_PARCELAS:
+                linhas.append(f"- ... e mais {len(grupo) - LIMITE_LINHAS_PARCELAS} nota(s), incluídas no total.")
+        partes = []
+        if "Despesa" in totais:
+            partes.append(f"gastou {_moeda(totais['Despesa'])} em compras")
+        if "Receita" in totais:
+            partes.append(f"vendeu {_moeda(totais['Receita'])}")
+        abertura = f"{filtro['periodo'][0].upper()}{filtro['periodo'][1:]}, você " + " e ".join(partes)
+        if len(totais) == 2:
+            abertura += f", com saldo de {_moeda(totais['Receita'] - totais['Despesa'])}"
+        linhas.insert(0, abertura + " (pela data de emissão das notas).")
+        if len(totais) == 2:
+            linhas.append(f"\n**Saldo** (vendas - compras): {_moeda(totais['Receita'] - totais['Despesa'])}.")
+        resultado = self._resultado(query, modo, "\n".join(linhas), None, [{"movimento": m} for m in notas], None)
+        resultado["busca"] = "resumo do período de emissão"
+        return resultado
+
     def _consultar_parcelas(self, query, modo, session, filtro):
         """Lista TODAS as parcelas abertas do filtro (vencidas, a vencer ou em aberto) e soma os saldos."""
         hoje = date.today()
@@ -589,6 +750,8 @@ class Agent3:
     @staticmethod
     def _correspondencias_textuais(query, movimentos):
         termos = {termo for termo in _termos(query) - PALAVRAS_BUSCA if len(termo) > 2}
+        for termo in list(termos):
+            termos |= SINONIMOS.get(termo, set())
         ranking = []
         for mov in movimentos:
             campos = f"{mov.descricao_produtos or ''} {_nome_pessoa(mov.emitente)} {_nome_pessoa(mov.destinatario)}"
@@ -695,10 +858,17 @@ class Agent3:
                 ~RagEmbedding.id_movimento_contas.in_(ativos),
             ).delete(synchronize_session=False)
             session.commit()
+        enviados = []  # (instante, quantidade) dos lotes do último minuto
         for inicio in range(0, len(ids), LOTE_EMBEDDING):
             lote = ids[inicio:inicio + LOTE_EMBEDDING]
             if not self.db_session:
                 session.rollback()
+            agora = time.monotonic()
+            enviados = [(t, n) for t, n in enviados if agora - t < 60]
+            if enviados and sum(n for _, n in enviados) + len(lote) > EMBEDDINGS_POR_MINUTO:
+                time.sleep(max(0.0, 60 - (agora - enviados[0][0])) + 0.5)
+                enviados = []
+            enviados.append((time.monotonic(), len(lote)))
             vetores = self._embed([textos[mid] for mid in lote], "RETRIEVAL_DOCUMENT")
             self._travar_indice(session)
             atuais = self._consulta_ativos(session).filter(MovimentoContas.id_movimento_contas.in_(lote)).populate_existing()
@@ -854,6 +1024,22 @@ class Agent3:
                 ))
         return "\n".join(blocos) or "nenhum lançamento"
 
+    @staticmethod
+    def _maiores_lancamentos(session: Session, quantidade: int = 5) -> str:
+        """Maiores compras e vendas de todo o banco (para "qual a maior venda/compra")."""
+        blocos = []
+        for tipo, rotulo in (("Despesa", "Maiores compras"), ("Receita", "Maiores vendas")):
+            notas = (session.query(MovimentoContas).options(selectinload(MovimentoContas.emitente))
+                     .filter(MovimentoContas.status == "ativo", MovimentoContas.tipo == tipo)
+                     .order_by(MovimentoContas.valor_total.desc()).limit(quantidade).all())
+            if notas:
+                blocos.append(f"{rotulo}:\n" + "\n".join(
+                    f"- Lançamento #{m.id_movimento_contas}, NF {m.numero_nota_fiscal or 'sem número'}, "
+                    f"{_nome_pessoa(m.emitente)}, {_data(m.data_emissao)}, {_moeda(m.valor_total)}: "
+                    f"{(m.descricao_produtos or '').replace(chr(10), '; ')[:120]}"
+                    for m in notas))
+        return "\n".join(blocos) or "nenhum lançamento"
+
     def _montar_contexto(self, registros: List[Dict[str, Any]], busca: str, session: Session) -> str:
         if busca == "nota fiscal":
             return ("Notas fiscais que correspondem ao número informado. O valor total é da nota inteira; "
@@ -891,6 +1077,7 @@ class Agent3:
             f"Totais por categoria (todos os lançamentos ativos; um lançamento com duas categorias conta nas duas):\n"
             f"{self._totais_por_categoria(session)}\n\n"
             f"Totais por fornecedor/cliente (todos os lançamentos ativos):\n{self._totais_por_pessoa(session)}\n\n"
+            f"Maiores lançamentos (todos os lançamentos ativos):\n{self._maiores_lancamentos(session)}\n\n"
             f"{cabecalho}:\n\n" + "\n\n".join(secoes) + f"\n\n{totais}"
         )
 
@@ -914,7 +1101,9 @@ Pergunta: {user_query}
             thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
-        for modelo in MODELOS_GERACAO:
+        chave = (self.api_key or "")[-8:]
+        disponiveis = [m for m in MODELOS_GERACAO if _MODELOS_ESGOTADOS.get((chave, m), 0) <= time.monotonic()]
+        for modelo in disponiveis or MODELOS_GERACAO[-1:]:
             try:
                 response = _com_retentativa(lambda timeout: self.client.models.generate_content(
                     model=modelo, contents=prompt,
@@ -925,6 +1114,10 @@ Pergunta: {user_query}
                                modelo, type(e).__name__, getattr(e, "code", None))
                 if _chave_invalida(e):
                     raise
+                if isinstance(e, genai_errors.APIError) and e.code == 429:
+                    # Pula este modelo nas próximas perguntas em vez de gastar tempo com ele.
+                    pausa = PAUSA_COTA_DIARIA if _cota_diaria(e) else PAUSA_COTA_MINUTO
+                    _MODELOS_ESGOTADOS[(chave, modelo)] = time.monotonic() + pausa
                 # Um fallback indisponível não deve esconder quota ou timeout do modelo anterior.
                 if erro_provedor is None or (_erro_temporario(e) and not _erro_temporario(erro_provedor)):
                     erro_provedor = e

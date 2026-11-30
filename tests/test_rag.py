@@ -41,6 +41,12 @@ class GeminiFalso:
         return SimpleNamespace(text="Resposta gerada com base nos dados.")
 
 
+@pytest.fixture(autouse=True)
+def modelos_com_cota(monkeypatch):
+    """Cada teste começa sem modelos marcados como sem cota."""
+    monkeypatch.setattr(agent_RAG, "_MODELOS_ESGOTADOS", {})
+
+
 @pytest.fixture
 def gemini(monkeypatch):
     falso = GeminiFalso()
@@ -556,3 +562,82 @@ def test_parcelas_vencidas_e_por_vencimento_sem_chave(client, monkeypatch):
     mes = f"{agent_RAG.MESES[futura.month - 1]} de {futura.year}"
     vencimento = agente.run_query(f"Quais contas vencem em {mes}?")
     assert vencimento["busca"] == "parcelas em aberto por vencimento" and len(vencimento["fontes"]) == 1
+
+
+@pytest.mark.parametrize("pergunta, tipos, inicio", [
+    ("Quanto gastei no mês de outubro e quanto recebi", ["Despesa", "Receita"], date(2026, 10, 1)),
+    ("Quanto gastei e quanto vendi em setembro de 2026", ["Despesa", "Receita"], date(2026, 9, 1)),
+    ("Qual foi meu saldo em agosto", ["Despesa", "Receita"], date(2026, 8, 1)),
+    ("Quais foram minhas compras de outubro", ["Despesa"], date(2026, 10, 1)),
+    ("Quais foram as vendas de dezembro", ["Receita"], date(2025, 12, 1)),   # mês futuro: ano anterior
+    ("Resumo de out/2025", ["Despesa", "Receita"], date(2025, 10, 1)),
+])
+def test_interpreta_perguntas_de_periodo(pergunta, tipos, inicio):
+    r = agent_RAG.interpretar_pergunta_periodo(pergunta, hoje=date(2026, 11, 30))
+    assert r["tipos"] == tipos and r["inicio"] == inicio
+
+
+@pytest.mark.parametrize("pergunta", ["Quanto gastei com adubo", "Quem é meu maior fornecedor", "Tenho um set de chaves"])
+def test_sem_periodo_nao_vira_resumo(pergunta):
+    assert agent_RAG.interpretar_pergunta_periodo(pergunta, hoje=date(2026, 11, 30)) is None
+
+
+def test_resumo_do_periodo_compras_vendas_e_saldo_sem_chave(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _lancar(client, "1", "Posto", "Diesel", valor=300, data="2026-10-05")
+    _lancar(client, "2", "Loja", "Peças", valor=200, data="2026-10-20")
+    _lancar(client, "3", "Posto", "Diesel", valor=999, data="2026-09-30")              # outro mês
+    _lancar(client, "4", "Cerealista", "Soja", valor=1000, tipo="Receita", data="2026-10-15")
+    r = Agent3().run_query("Quanto gastei no mês de outubro de 2026 e quanto recebi?")
+    assert r["busca"] == "resumo do período de emissão" and len(r["fontes"]) == 3
+    assert "gastou R$ 500,00 em compras e vendeu R$ 1.000,00, com saldo de R$ 500,00" in r["resposta"]
+    negativo = Agent3().run_query("Qual meu saldo em setembro de 2026")
+    assert "-R$ 999,00" in negativo["resposta"]
+
+
+def test_pergunta_aberta_com_periodo_so_envia_notas_do_periodo(client, gemini):
+    _lancar(client, "1", "Posto", "Diesel", data="2026-10-05")
+    _lancar(client, "2", "Loja", "Peças", data="2026-03-05")
+    r = Agent3(api_key="teste").run_query("Quais fornecedores aparecem em outubro de 2026?")
+    assert [f["numero_nota_fiscal"] for f in r["fontes"]] == ["1"]
+
+
+def test_cota_diaria_esgotada_pula_o_modelo_nas_proximas_perguntas(client, gemini, monkeypatch):
+    from google.genai import errors
+    monkeypatch.setattr(agent_RAG, "ESPERA_INICIAL", 0)
+    monkeypatch.setattr(agent_RAG, "_MODELOS_ESGOTADOS", {})
+    _lancar(client, "1", "Posto", "Diesel")
+    principal = agent_RAG.MODELOS_GERACAO[0]
+    chamadas = []
+    gerar_original = gemini.generate_content
+
+    def gerar(model, contents, config):
+        chamadas.append(model)
+        if model == principal:
+            raise errors.ClientError(429, {"error": {"code": 429, "message": "quota",
+                                                     "details": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}})
+        return gerar_original(model, contents, config)
+
+    monkeypatch.setattr(gemini, "generate_content", gerar)
+    agente = Agent3(api_key="teste")
+    agente.run_query("Resuma as compras de diesel")
+    assert chamadas.count(principal) == 1            # cota diária: sem nova tentativa
+    chamadas.clear()
+    assert agente.run_query("Resuma as compras de diesel")["modelo"] != principal
+    assert principal not in chamadas                 # pulado na pergunta seguinte
+
+
+def test_indexacao_espera_o_tempo_pedido_no_limite_por_minuto():
+    from google.genai import errors
+    erro = errors.ClientError(429, {"error": {"code": 429, "message": "Please retry in 5.9s."}})
+    assert agent_RAG._espera_sugerida(erro) == 5.9
+    assert not agent_RAG._cota_diaria(erro)
+
+
+def test_busca_textual_usa_sinonimos_e_contexto_traz_maiores_lancamentos(client, gemini):
+    _lancar(client, "1", "Nutrição Animal", "Sal mineral bovino 25 kg", valor=300)
+    _lancar(client, "2", "Loja", "Parafuso", valor=50)
+    _lancar(client, "3", "Cerealista", "Soja", valor=9000, tipo="Receita")
+    r = Agent3(api_key="teste").run_query("O que comprei para o gado", "simples")
+    assert r["fontes"][0]["numero_nota_fiscal"] == "1"
+    assert "Maiores vendas:\n- Lançamento #3, NF 3, Cerealista" in gemini.prompts[0]
