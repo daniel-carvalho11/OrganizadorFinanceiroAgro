@@ -331,6 +331,13 @@ def interpretar_pergunta_periodo(consulta, hoje=None):
     return {"inicio": periodo[0], "fim": periodo[1], "periodo": periodo[2], "tipos": tipos}
 
 
+# Máquinas e sua manutenção: "quanto gastei com máquinas" também encontra peças, oficinas e pneus.
+MAQUINAS = frozenset({
+    "maquina", "maquinas", "maquinario", "trator", "tratores", "colheitadeira", "colheitadeiras",
+    "implemento", "implementos", "peca", "pecas", "oficina", "correia", "correias", "bucha", "buchas",
+    "rolamento", "rolamentos", "pneu", "pneus", "hidraulico", "plantadeira", "pulverizador",
+})
+
 # Sinônimos usados na busca textual (o modo Embeddings já entende essas relações pelo significado).
 _GRUPOS_SINONIMOS = (
     {"gado", "rebanho", "boi", "bois", "vaca", "vacas", "bovino", "bovinos", "bezerro", "bezerros", "novilha",
@@ -340,6 +347,7 @@ _GRUPOS_SINONIMOS = (
     {"adubo", "adubos", "fertilizante", "fertilizantes", "npk", "ureia", "potassio", "calcario", "gesso"},
     {"irrigacao", "gotejamento", "mangueira", "aspersor", "valvula"},
     {"cerca", "cercas", "mourao", "arame", "isolador", "grampo"},
+    MAQUINAS,
 )
 SINONIMOS = {palavra: grupo - {palavra} for grupo in _GRUPOS_SINONIMOS for palavra in grupo}
 
@@ -349,6 +357,9 @@ def _menciona_produto(descricao, produto):
     palavras = _termos(descricao or "")
     if termos in ({"adubo"}, {"adubos"}, {"fertilizante"}, {"fertilizantes"}):
         return bool(palavras & FERTILIZANTES)
+    if len(termos) == 1 and termos <= {"maquina", "maquinas", "maquinario", "peca", "pecas"}:
+        # Palavra genérica: vale qualquer item de máquina; peças específicas (ex.: rolamento) seguem literais.
+        return bool(palavras & MAQUINAS)
     return bool(termos) and termos <= palavras
 
 
@@ -356,7 +367,9 @@ SYSTEM_INSTRUCTION = """Você é um assistente de gestão financeira de uma prop
 Responda em português do Brasil, usando SOMENTE os dados fornecidos no contexto.
 Regras:
 - Não invente valores, datas, pessoas ou lançamentos que não estejam nos dados.
-- Se os dados não forem suficientes para responder, diga isso claramente e explique o que falta.
+- Responda primeiro com o que os dados mostram. Nunca comece dizendo que os dados são insuficientes.
+  Se só parte da informação estiver disponível, acrescente no FINAL uma única frase curta dizendo o que falta.
+  Se nada nos dados responder à pergunta, diga isso em uma frase.
 - Considere erros de digitação evidentes quando a descrição do produto confirmar a interpretação.
   Se uma nota contém o produto procurado, cite a compra mesmo que falte o preço individual.
   Em notas com vários produtos, identifique o valor da nota inteira e só atribua um valor ao item
@@ -536,7 +549,8 @@ class Agent3:
                 session.close()
             etapa = "geração da resposta pelo Gemini"
             resposta, modelo = self._generate_response(consulta, contexto, prazo)
-            resultado.update(resposta=resposta, modelo=modelo)
+            resultado.update(resposta=resposta, modelo=modelo,
+                             fontes=self._fontes_citadas(resposta, resultado["fontes"]))
             return resultado
         except ErroConsultaRAG:
             raise
@@ -587,6 +601,10 @@ class Agent3:
                 detalhamento_completo = False
             else:
                 totais_itens.extend(i.valor_total for i in itens)
+        if produto and not notas:
+            resultado = self._resultado(query, modo, self._sem_notas(session, produto, escopo), None, [], None)
+            resultado["busca"] = "produto"
+            return resultado
         linhas = [f"{escopo}{f' com {produto}' if produto else ''}: {len(notas)} nota(s)."]
         linhas.extend(f"- NF {m.numero_nota_fiscal or 'sem número'} (lançamento #{m.id_movimento_contas}), "
                       f"{_nome_pessoa(m.emitente)}, {_data(m.data_emissao)}, {_moeda(m.valor_total)}." for m in notas)
@@ -604,6 +622,42 @@ class Agent3:
         else:
             resultado["busca"] = "produto"
         return resultado
+
+    def _fontes_citadas(self, resposta, fontes):
+        """Coloca no topo das fontes os lançamentos citados na resposta (ex.: maiores vendas vindas dos totais)."""
+        citados = list(dict.fromkeys(int(n) for n in re.findall(r"#\s*(\d+)", resposta or "")))
+        if not citados:
+            return fontes
+        por_id = {f["id_movimento_contas"]: f for f in fontes}
+        faltando = [i for i in citados if i not in por_id]
+        if faltando:
+            session = self._get_session()
+            try:
+                extras = self._consulta_ativos(session).filter(
+                    MovimentoContas.id_movimento_contas.in_(faltando)).all()
+                por_id.update((f["id_movimento_contas"], f) for f in
+                              self._resultado("", "", "", None, [{"movimento": m} for m in extras], None)["fontes"])
+            finally:
+                if not self.db_session:
+                    session.close()
+        topo = [dict(por_id[i], citado=True) for i in citados if i in por_id]
+        return topo + [f for f in fontes if f["id_movimento_contas"] not in set(citados)]
+
+    @staticmethod
+    def _sem_notas(session, produto, escopo):
+        """Explica que nenhuma nota cita o produto e sugere produtos que existem no banco."""
+        contagem = {}
+        for (descricoes,) in (session.query(MovimentoContas.descricao_produtos)
+                              .filter(MovimentoContas.status == "ativo").all()):
+            for linha in (descricoes or "").splitlines():
+                linha = linha.strip()
+                if len(linha) > 3:
+                    contagem[linha] = contagem.get(linha, 0) + 1
+        sugestoes = sorted(contagem, key=lambda d: (-contagem[d], d))[:8]
+        texto = f"Não encontrei nenhuma nota com {produto} ({escopo.lower()})."
+        if sugestoes:
+            texto += "\nProdutos que aparecem nas notas e podem ser pesquisados:\n" + "\n".join(f"- {d}" for d in sugestoes)
+        return texto
 
     def _consultar_periodo(self, query, modo, session, filtro):
         """Compras e/ou vendas emitidas no período, com totais por categoria e saldo, calculados no banco."""

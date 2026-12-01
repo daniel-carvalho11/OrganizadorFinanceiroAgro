@@ -641,3 +641,37 @@ def test_busca_textual_usa_sinonimos_e_contexto_traz_maiores_lancamentos(client,
     r = Agent3(api_key="teste").run_query("O que comprei para o gado", "simples")
     assert r["fontes"][0]["numero_nota_fiscal"] == "1"
     assert "Maiores vendas:\n- Lançamento #3, NF 3, Cerealista" in gemini.prompts[0]
+
+
+def test_gasto_com_maquinas_inclui_pecas_e_oficina(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _lancar(client, "1", "Peças Trator", "Kit de buchas do trator", valor=500)
+    _lancar(client, "2", "Oficina", "Correia para colheitadeira", valor=300)
+    _lancar(client, "3", "Loja", "Arame farpado", valor=50)
+    r = Agent3(api_key=None).run_query("Quanto gastei com máquinas", "simples")
+    assert {f["numero_nota_fiscal"] for f in r["fontes"]} == {"1", "2"}
+    assert "R$ 800,00" in r["resposta"]
+
+
+def test_produto_inexistente_avisa_e_sugere_produtos(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _lancar(client, "1", "Loja", "Arame farpado", valor=50)
+    r = Agent3(api_key=None).run_query("Quanto gastei com caminhão", "simples")
+    assert r["resposta"].startswith("Não encontrei nenhuma nota com caminhão")
+    assert "- Arame farpado" in r["resposta"]
+    assert r["fontes"] == []
+
+
+def test_fontes_trazem_primeiro_os_lancamentos_citados(client, gemini, monkeypatch):
+    for i in range(3):
+        _lancar(client, str(i + 1), "Loja", "Parafuso", valor=10)
+    venda = _lancar(client, "9", "Cerealista", "Soja", valor=9000, tipo="Receita", data="2020-01-01")
+    monkeypatch.setattr(gemini, "generate_content",
+                        lambda model, contents, config: SimpleNamespace(text=f"A maior venda foi o Lançamento #{venda}."))
+    r = Agent3(api_key="teste").run_query("Qual foi minha maior venda", "simples")
+    assert r["fontes"][0]["id_movimento_contas"] == venda and r["fontes"][0]["citado"]
+    assert sum(1 for f in r["fontes"] if f.get("citado")) == 1
+
+
+def test_prompt_pede_resposta_direta():
+    assert "Nunca comece dizendo que os dados são insuficientes" in agent_RAG.SYSTEM_INSTRUCTION
