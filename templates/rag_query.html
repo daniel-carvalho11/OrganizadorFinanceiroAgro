@@ -121,10 +121,11 @@
             $('ragResposta').innerHTML = formatarResposta(dados.resposta);
 
             $('ragColSimilaridade').classList.toggle('hidden', !embeddings);
-            $('ragQtdFontes').textContent = `${dados.fontes.length} lançamento(s) consultados`;
+            const citados = dados.fontes.filter(f => f.citado).length;
+            $('ragQtdFontes').textContent = `${dados.fontes.length} lançamento(s) consultados` + (citados ? ` · ${citados} citado(s) na resposta` : '');
             $('ragFontes').innerHTML = dados.fontes.length ? dados.fontes.map(f => `
                 <tr class="hover:bg-slate-50">
-                    <td class="px-4 py-2 font-mono font-semibold text-slate-700">#${esc(f.id_movimento_contas)}</td>
+                    <td class="px-4 py-2 font-mono font-semibold text-slate-700">#${esc(f.id_movimento_contas)}${f.citado ? ' <span class="ml-1 px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 font-sans text-[10px]">citado</span>' : ''}</td>
                     <td class="px-4 py-2"><span class="${f.tipo === 'Despesa' ? 'text-rose-600' : 'text-emerald-600'} font-semibold">${esc(f.tipo)}</span></td>
                     <td class="px-4 py-2 font-mono">${esc(f.numero_nota_fiscal || '--')}</td>
                     <td class="px-4 py-2">${dataBr(f.data_emissao)}</td>
