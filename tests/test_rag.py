@@ -777,3 +777,13 @@ def test_pergunta_de_maior_venda_nao_ganha_total_somado(client, gemini, monkeypa
                         lambda model, contents, config: SimpleNamespace(text=f"A maior venda foi o Lançamento #{venda}."))
     r = Agent3(api_key="teste").run_query("Qual foi minha maior venda?", "simples")
     assert r["resposta"] == f"A maior venda foi o Lançamento #{venda}."
+
+
+def test_texto_do_indice_nao_depende_da_ordem_das_categorias(client):
+    _lancar(client, "1", "Seguradora", "Seguro do caminhão", categorias=["SEGUROS E PROTEÇÃO", "MANUTENÇÃO E OPERAÇÃO"])
+    with agent_RAG.SessionLocal() as s:
+        m = Agent3._consulta_ativos(s).first()
+        antes = Agent3._texto_movimento(m, para_indice=True)
+        m.classificacoes_associadas.reverse()
+        assert Agent3._texto_movimento(m, para_indice=True) == antes
+        s.rollback()
