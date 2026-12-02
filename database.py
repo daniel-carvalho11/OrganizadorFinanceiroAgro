@@ -21,7 +21,8 @@ if DATABASE_URL.startswith("postgres://"):
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+    # PostgreSQL: desiste da conexão em 10 s para o servidor nunca travar na inicialização.
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {"connect_timeout": 10},
     pool_pre_ping=True  # descarta conexões derrubadas pelo servidor (comum em bancos gerenciados)
 )
 
@@ -58,12 +59,21 @@ def criar_indices_nf_postgresql():
     numero = "ltrim(regexp_replace(numero_nota_fiscal, '[^0-9]', '', 'g'), '0')"
     try:
         with engine.begin() as conexao:
+            existentes = set(conexao.execute(text(
+                "SELECT indexname FROM pg_indexes WHERE tablename = 'movimento_contas'")).scalars())
+            if set(INDICES_NF_ATIVA) <= existentes:
+                return  # já aplicados: não pede lock na tabela (o deploy não espera transações abertas)
+            # Nunca espera indefinidamente por locks: o app precisa abrir a porta no deploy.
+            conexao.execute(text("SET LOCAL lock_timeout = '5s'"))
+            conexao.execute(text("SET LOCAL statement_timeout = '30s'"))
             # Serializa a criação dos índices quando vários workers iniciam juntos.
             conexao.execute(text("SELECT pg_advisory_xact_lock(13572468)"))
             for nome, tipo, colunas in (
                 (INDICES_NF_ATIVA[0], "Despesa", f"id_pessoa_emitente, ({numero})"),
                 (INDICES_NF_ATIVA[1], "Receita", f"({numero})"),
             ):
+                if nome in existentes:
+                    continue
                 conexao.execute(text(
                     f"CREATE UNIQUE INDEX IF NOT EXISTS {nome} ON movimento_contas ({colunas}) "
                     f"WHERE status = 'ativo' AND tipo = '{tipo}' AND {numero} <> ''"
