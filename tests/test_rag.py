@@ -679,3 +679,24 @@ def test_fontes_trazem_primeiro_os_lancamentos_citados(client, gemini, monkeypat
 
 def test_prompt_pede_resposta_direta():
     assert "Nunca comece dizendo que os dados são insuficientes" in agent_RAG.SYSTEM_INSTRUCTION
+
+
+def test_parcela_que_vence_nao_desatualiza_o_indice(client, gemini, monkeypatch):
+    from datetime import date
+    _lancar(client, "1", "Posto", "Diesel", data="2026-01-10")  # vencimento 30 dias depois
+    agente = Agent3(api_key="teste")
+
+    class Data(date):
+        dia = date(2026, 1, 15)
+
+        @classmethod
+        def today(cls):
+            return cls.dia
+
+    monkeypatch.setattr(agent_RAG, "date", Data)
+    agente.atualizar_indice()
+    with agent_RAG.SessionLocal() as s:
+        assert agente._estado_indice(s)[4] == []
+        Data.dia = date(2026, 3, 1)  # a parcela passou a estar vencida
+        assert agente._estado_indice(s)[4] == []
+        assert "(vencida)" in agente._texto_movimento(agente._consulta_ativos(s).first())

@@ -388,6 +388,9 @@ Regras:
 
 Formato da resposta:
 1. Comece com uma frase curta respondendo diretamente à pergunta.
+   Não faça somas de lançamentos: o sistema calcula e mostra o total dos lançamentos que você citar.
+   Por isso, cite pelo número (#) TODOS os lançamentos que respondem à pergunta e SOMENTE eles.
+   Depois, liste cada um em uma linha: Lançamento #, NF, fornecedor/cliente, data, valor e produtos.
 2. Quando a pergunta pedir apenas números de notas ou nomes de produtos, liste os dados solicitados e suas fontes.
 3. Em um resumo financeiro, agrupe os lançamentos relevantes em compras e vendas e informe os subtotais solicitados.
 4. Informe parcelas, saldos e vencimentos somente quando solicitados. Para a situação de cada parcela,
@@ -411,6 +414,10 @@ def _nome_pessoa(pessoa) -> str:
     if pessoa.nome_fantasia and pessoa.nome_fantasia != pessoa.razao_social:
         return f"{pessoa.razao_social} ({pessoa.nome_fantasia})"
     return pessoa.razao_social
+
+
+def _hash(texto: str) -> str:
+    return hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
 
 def _cosseno(a: List[float], b: List[float]) -> float:
@@ -563,8 +570,10 @@ class Agent3:
                 logger.warning("RAG sem resposta do Gemini; devolvendo os dados recuperados (%s)", type(erro).__name__)
                 resposta, modelo = self._resposta_sem_llm(registros), None
                 resultado["sem_llm"] = True
-            resultado.update(resposta=resposta, modelo=modelo,
-                             fontes=self._fontes_citadas(resposta, resultado["fontes"]))
+            fontes = self._fontes_citadas(resposta, resultado["fontes"])
+            if modelo:
+                resposta = self._total_citados(fontes) + resposta
+            resultado.update(resposta=resposta, modelo=modelo, fontes=fontes)
             return resultado
         except ErroConsultaRAG:
             raise
@@ -656,6 +665,17 @@ class Agent3:
                     session.close()
         topo = [dict(por_id[i], citado=True) for i in citados if i in por_id]
         return topo + [f for f in fontes if f["id_movimento_contas"] not in set(citados)]
+
+    @staticmethod
+    def _total_citados(fontes):
+        """Total dos lançamentos citados, somado pelo sistema (o modelo erra contas)."""
+        partes = []
+        for tipo, rotulo in (("Despesa", "Total gasto"), ("Receita", "Total recebido")):
+            valores = [f["valor_total"] for f in fontes if f.get("citado") and f["tipo"] == tipo]
+            if valores:
+                partes.append(f"{rotulo}: {_moeda(sum(valores))} ({len(valores)} lançamento(s))")
+        return ("**" + " | ".join(partes) + "** — soma calculada pelo sistema com os lançamentos citados.\n\n"
+                if partes else "")
 
     @staticmethod
     def _resposta_sem_llm(registros):
@@ -853,7 +873,7 @@ class Agent3:
         for m in movimentos:
             mid = m.id_movimento_contas
             if mid not in ids_pendentes:
-                indice.append((m, textos[mid], _ler_vetor(existentes[mid])))
+                indice.append((m, self._texto_movimento(m), _ler_vetor(existentes[mid])))
         info = {"total_indexados": len(indice), "atualizados_agora": 0, "removidos_agora": 0,
                 "pendentes": len(ids_pendentes) + len(removidos)}
         if not indice:
@@ -878,7 +898,7 @@ class Agent3:
         combinados = {}
         for m in self._correspondencias_textuais(query, movimentos):
             mid = m.id_movimento_contas
-            combinados[mid] = por_id.get(mid) or {"movimento": m, "texto": textos[mid]}
+            combinados[mid] = por_id.get(mid) or {"movimento": m, "texto": self._texto_movimento(m)}
         for registro in selecionados:
             combinados.setdefault(registro["movimento"].id_movimento_contas, registro)
         return (list(combinados.values())[:MAX_K] or self._registros_textuais(query, movimentos)), info
@@ -909,12 +929,16 @@ class Agent3:
             MovimentoContas.data_emissao.desc(), MovimentoContas.id_movimento_contas.desc(),
         ).all()
         existentes = {e.id_movimento_contas: e for e in session.query(RagEmbedding).all()}
-        textos = {m.id_movimento_contas: self._texto_movimento(m) for m in movimentos}
-        hashes = {mid: hashlib.sha256(t.encode("utf-8")).hexdigest() for mid, t in textos.items()}
+        textos = {m.id_movimento_contas: self._texto_movimento(m, para_indice=True) for m in movimentos}
+        hashes = {mid: _hash(t) for mid, t in textos.items()}
+        # Vetores gravados antes desta versão usam o texto com a situação do dia: continuam válidos
+        # enquanto esse texto não mudar; quando mudar, a nota é revetorizada uma única vez.
+        hashes_antigos = {m.id_movimento_contas: _hash(self._texto_movimento(m)) for m in movimentos}
         pendentes = [
             m for m in movimentos
             if m.id_movimento_contas not in existentes
-            or existentes[m.id_movimento_contas].hash_texto != hashes[m.id_movimento_contas]
+            or existentes[m.id_movimento_contas].hash_texto not in (
+                hashes[m.id_movimento_contas], hashes_antigos[m.id_movimento_contas])
             or existentes[m.id_movimento_contas].modelo != MODELO_EMBEDDING
             or _ler_vetor(existentes[m.id_movimento_contas]) is None
         ]
@@ -957,7 +981,7 @@ class Agent3:
             vetores = self._embed([textos[mid] for mid in lote], "RETRIEVAL_DOCUMENT")
             self._travar_indice(session)
             atuais = self._consulta_ativos(session).filter(MovimentoContas.id_movimento_contas.in_(lote)).populate_existing()
-            por_id = {m.id_movimento_contas: self._texto_movimento(m) for m in atuais}
+            por_id = {m.id_movimento_contas: self._texto_movimento(m, para_indice=True) for m in atuais}
             existentes = {e.id_movimento_contas: e for e in session.query(RagEmbedding).filter(
                 RagEmbedding.id_movimento_contas.in_(lote)).populate_existing()}
             gravados = 0
@@ -1013,8 +1037,12 @@ class Agent3:
     # 2. Augmentation
     # ------------------------------------------------------------------
     @staticmethod
-    def _texto_movimento(m: MovimentoContas) -> str:
-        """Converte um lançamento em texto estruturado (usado no prompt e no embedding)."""
+    def _texto_movimento(m: MovimentoContas, para_indice: bool = False) -> str:
+        """Converte um lançamento em texto estruturado (usado no prompt e no embedding).
+
+        Com para_indice=True, a parcela leva a situação gravada no banco ("aberta"), e não a
+        calculada pela data de hoje ("vencida"). Assim o texto vetorizado não muda sozinho
+        quando uma parcela vence, e a nota não volta a ficar pendente no índice a cada dia."""
         hoje = date.today()
         natureza = "Contas a Pagar" if m.tipo == "Despesa" else "Contas a Receber"
         classificacoes = "; ".join(
@@ -1024,7 +1052,7 @@ class Agent3:
         parcelas = []
         for p in sorted(m.parcelas, key=lambda p: (p.data_vencimento or date.max, p.id_parcela or 0)):
             situacao = p.status
-            if p.status == "aberta" and p.data_vencimento and p.data_vencimento < hoje:
+            if not para_indice and p.status == "aberta" and p.data_vencimento and p.data_vencimento < hoje:
                 situacao = "vencida"
             parcelas.append(
                 f"{p.identificacao}: vencimento {_data(p.data_vencimento)}, valor {_moeda(p.valor_parcela)}, "
