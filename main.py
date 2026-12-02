@@ -356,9 +356,10 @@ def rag_query():
     inicio = monotonic()
     app.logger.info("RAG iniciado id=%s modo=%s", consulta_id, modo)
     try:
-        resultado = Agent3(api_key=api_key).run_query(pergunta, modo)
-        if resultado.get("indice", {}).get("pendentes"):
+        if modo == "embeddings":
+            # Indexa as notas pendentes (ex.: gravadas por script) mesmo se esta consulta falhar.
             _agendar_atualizacao_indice(api_key)
+        resultado = Agent3(api_key=api_key).run_query(pergunta, modo)
         return jsonify({"status": "success", **resultado})
     except ValueError as ve:
         return jsonify({"status": "error", "message": str(ve)}), 400

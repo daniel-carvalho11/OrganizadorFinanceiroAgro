@@ -362,7 +362,7 @@ def test_limite_de_uso_nos_embeddings_continua_pela_busca_textual(client, gemini
     assert dados["fontes"][0]["id_movimento_contas"] == id_diesel
 
 
-def test_fallback_indisponivel_preserva_erro_de_quota(client, gemini, monkeypatch):
+def test_sem_modelo_disponivel_devolve_os_dados_do_banco(client, gemini, monkeypatch):
     from google.genai import errors
 
     monkeypatch.setattr(agent_RAG, "ESPERA_INICIAL", 0)
@@ -375,8 +375,11 @@ def test_fallback_indisponivel_preserva_erro_de_quota(client, gemini, monkeypatc
 
     monkeypatch.setattr(gemini, "generate_content", gerar)
     res = client.post("/api/rag/consulta", json={"pergunta": "diesel", "api_key": "teste"})
-    assert res.status_code == 503
-    assert "limite de uso" in res.get_json()["message"]
+    assert res.status_code == 200
+    dados = res.get_json()
+    assert dados["sem_llm"] and dados["modelo"] is None
+    assert dados["resposta"].startswith("O Gemini não respondeu a tempo")
+    assert "Lançamento #1, NF 1, Posto" in dados["resposta"]
 
 
 def test_resposta_truncada_usa_outro_modelo(client, gemini, monkeypatch):
@@ -398,8 +401,8 @@ def test_resposta_truncada_usa_outro_modelo(client, gemini, monkeypatch):
 @pytest.mark.parametrize("falha, status, mensagem, chamadas_esperadas", [
     ("chave", 400, "Chave do Gemini inválida", 1),
     ("bloqueio", 422, "bloqueou a geração", 1),
-    ("timeout", 504, "excedeu o tempo", 2 * len(agent_RAG.MODELOS_GERACAO)),
-    ("vazia", 502, "vazia ou incompleta", len(agent_RAG.MODELOS_GERACAO)),
+    ("timeout", 200, "não respondeu a tempo", len(agent_RAG.MODELOS_GERACAO)),
+    ("vazia", 200, "não respondeu a tempo", len(agent_RAG.MODELOS_GERACAO)),
 ])
 def test_falhas_de_geracao_retornam_mensagem_e_status(
     client, gemini, monkeypatch, falha, status, mensagem, chamadas_esperadas,
@@ -412,7 +415,7 @@ def test_falhas_de_geracao_retornam_mensagem_e_status(
 
     def gerar(model, contents, config):
         chamadas.append(model)
-        assert config.http_options.timeout == agent_RAG.TIMEOUT_GEMINI_MS
+        assert config.http_options.timeout == agent_RAG.TIMEOUT_GERACAO_MS
         if falha == "chave":
             raise errors.ClientError(400, {"error": {"details": [{"reason": "API_KEY_INVALID"}]}})
         if falha == "timeout":
@@ -424,7 +427,8 @@ def test_falhas_de_geracao_retornam_mensagem_e_status(
     monkeypatch.setattr(gemini, "generate_content", gerar)
     res = client.post("/api/rag/consulta", json={"pergunta": "diesel", "api_key": "teste"})
     assert res.status_code == status
-    assert mensagem in res.get_json()["message"]
+    dados = res.get_json()
+    assert mensagem in (dados["resposta"] if status == 200 else dados["message"])
     assert len(chamadas) == chamadas_esperadas
 
 

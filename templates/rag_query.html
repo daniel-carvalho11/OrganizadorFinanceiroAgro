@@ -113,6 +113,7 @@
                 if (dados.indice.atualizados_agora) meta += etiqueta(`${dados.indice.atualizados_agora} vetorizados agora`, 'bg-amber-50 text-amber-700');
                 if (dados.indice.pendentes) meta += etiqueta('Índice com atualização pendente', 'bg-amber-50 text-amber-700');
             }
+            if (dados.sem_llm) meta += etiqueta('Gemini sem resposta: dados do banco', 'bg-rose-50 text-rose-700');
             if (dados.busca === 'textual' && dados.modo === 'embeddings') {
                 meta += etiqueta('Resultado por busca textual', 'bg-amber-50 text-amber-700');
             }
@@ -164,7 +165,7 @@
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ pergunta, modo, api_key: apiKey }),
-                    signal: AbortSignal.timeout(45000)
+                    signal: AbortSignal.timeout(70000)
                 });
                 let dados;
                 try { dados = await resp.json(); } catch (e) { throw new Error(`Erro ${resp.status} no servidor ao consultar o RAG.`); }

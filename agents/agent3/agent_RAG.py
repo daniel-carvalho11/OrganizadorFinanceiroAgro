@@ -43,7 +43,10 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 MODOS = ("simples", "embeddings")
-MODELOS_GERACAO = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+# O flash-lite vem primeiro: é o mais rápido e o que menos estoura o tempo no plano gratuito.
+# Pode ser trocado sem mexer no código: RAG_MODELOS="gemini-3.5-flash,gemini-3.5-flash-lite".
+MODELOS_GERACAO = [m.strip() for m in os.getenv(
+    "RAG_MODELOS", "gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.6-flash").split(",") if m.strip()]
 MODELO_EMBEDDING = "gemini-embedding-001"
 DIMENSAO_EMBEDDING = 768
 LIMITE_REGISTROS = 20   # RAG simples: limita o contexto para manter o desempenho
@@ -66,7 +69,8 @@ CODIGOS_TEMPORARIOS = {408, 429, 500, 502, 503, 504}
 TENTATIVAS_GEMINI = 3
 ESPERA_INICIAL = 2.0    # segundos (2s, 4s...)
 TIMEOUT_GEMINI_MS = 12_000
-PRAZO_CONSULTA_S = 35
+TIMEOUT_GERACAO_MS = 18_000  # por modelo; se estourar, passa direto para o próximo
+PRAZO_CONSULTA_S = 50
 TRAVA_INDICE_PG = 24681357  # pg_advisory_xact_lock: um worker por vez atualiza o índice
 
 
@@ -129,15 +133,15 @@ PAUSA_COTA_DIARIA = 3600.0   # testa o modelo de novo após 1 hora
 PAUSA_COTA_MINUTO = 60.0
 
 
-def _com_retentativa(chamada, tentativas: int = TENTATIVAS_GEMINI, prazo=None):
+def _com_retentativa(chamada, tentativas: int = TENTATIVAS_GEMINI, prazo=None, timeout_ms: int = TIMEOUT_GEMINI_MS):
     """Executa a chamada ao Gemini repetindo em falhas passageiras (429/5xx/timeout).
     Sem prazo (indexação em segundo plano), respeita a espera pedida pelo Gemini no 429."""
     for tentativa in range(tentativas):
-        restante = TIMEOUT_GEMINI_MS if prazo is None else int((prazo - time.monotonic()) * 1000)
+        restante = timeout_ms if prazo is None else int((prazo - time.monotonic()) * 1000)
         if restante <= 0:
             raise TimeoutError("Prazo da consulta RAG esgotado.")
         try:
-            return chamada(min(restante, TIMEOUT_GEMINI_MS))
+            return chamada(min(restante, timeout_ms))
         except Exception as erro:
             if tentativa == tentativas - 1 or not _erro_temporario(erro) or _cota_diaria(erro):
                 raise
@@ -548,7 +552,17 @@ class Agent3:
             if not self.db_session:
                 session.close()
             etapa = "geração da resposta pelo Gemini"
-            resposta, modelo = self._generate_response(consulta, contexto, prazo)
+            try:
+                resposta, modelo = self._generate_response(consulta, contexto, prazo)
+            except (genai_errors.APIError, TimeoutError, ConnectionError, httpx.TransportError, ErroConsultaRAG) as erro:
+                if isinstance(erro, ErroConsultaRAG) and erro.status_http not in (502, 503, 504):
+                    raise
+                if not isinstance(erro, ErroConsultaRAG) and (_chave_invalida(erro) or not (
+                        _erro_temporario(erro) or isinstance(erro, (TimeoutError, ConnectionError, httpx.TransportError)))):
+                    raise
+                logger.warning("RAG sem resposta do Gemini; devolvendo os dados recuperados (%s)", type(erro).__name__)
+                resposta, modelo = self._resposta_sem_llm(registros), None
+                resultado["sem_llm"] = True
             resultado.update(resposta=resposta, modelo=modelo,
                              fontes=self._fontes_citadas(resposta, resultado["fontes"]))
             return resultado
@@ -642,6 +656,23 @@ class Agent3:
                     session.close()
         topo = [dict(por_id[i], citado=True) for i in citados if i in por_id]
         return topo + [f for f in fontes if f["id_movimento_contas"] not in set(citados)]
+
+    @staticmethod
+    def _resposta_sem_llm(registros):
+        """Plano B: o Gemini não respondeu a tempo, então mostra os lançamentos encontrados com os subtotais."""
+        linhas = ["O Gemini não respondeu a tempo. Estes são os lançamentos encontrados para a pergunta:"]
+        for tipo, titulo in (("Despesa", "Compras"), ("Receita", "Vendas")):
+            grupo = [r["movimento"] for r in registros if r["movimento"].tipo == tipo]
+            if not grupo:
+                continue
+            linhas.append(f"\n{titulo} ({len(grupo)}), subtotal {_moeda(sum(m.valor_total or 0 for m in grupo))}:")
+            linhas.extend(
+                f"- Lançamento #{m.id_movimento_contas}, NF {m.numero_nota_fiscal or 'sem número'}, "
+                f"{_nome_pessoa(m.emitente)}, {_data(m.data_emissao)}, {_moeda(m.valor_total)}: "
+                f"{(m.descricao_produtos or '').replace(chr(10), '; ')[:100]}"
+                for m in grupo[:10])
+        linhas.append("\nTente novamente em alguns segundos para receber a resposta elaborada pelo Gemini.")
+        return "\n".join(linhas)
 
     @staticmethod
     def _sem_notas(session, produto, escopo):
@@ -1162,7 +1193,7 @@ Pergunta: {user_query}
                 response = _com_retentativa(lambda timeout: self.client.models.generate_content(
                     model=modelo, contents=prompt,
                     config=config.model_copy(update={"http_options": types.HttpOptions(timeout=timeout)}),
-                ), tentativas=2, prazo=prazo)
+                ), tentativas=1, prazo=prazo, timeout_ms=TIMEOUT_GERACAO_MS)
             except (genai_errors.APIError, TimeoutError, ConnectionError, httpx.TransportError) as e:
                 logger.warning("Falha de geração no Gemini (modelo=%s, erro=%s, código=%s)",
                                modelo, type(e).__name__, getattr(e, "code", None))
