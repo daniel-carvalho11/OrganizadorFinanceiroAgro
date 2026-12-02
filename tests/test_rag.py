@@ -569,6 +569,74 @@ def test_parcelas_vencidas_e_por_vencimento_sem_chave(client, monkeypatch):
     assert vencimento["busca"] == "parcelas em aberto por vencimento" and len(vencimento["fontes"]) == 1
 
 
+@pytest.mark.parametrize("pergunta, papel, documento, nome, inicio", [
+    ('Qual o valor total das parcelas que vencerão a partir de outubro de 2025 do faturado "BELTRANO DE SOUZA"',
+     "destinatario", None, "BELTRANO DE SOUZA", date(2025, 10, 1)),
+    ("Quanto o faturado 123.456.789-09 tem de parcelas que vão vencer a partir de 10/2025",
+     "destinatario", "12345678909", None, date(2025, 10, 1)),
+    ("Parcelas do fornecedor 12.345.678/0001-95 desde 15/10/2025",
+     "emitente", "12345678000195", None, date(2025, 10, 15)),
+    ("Quais parcelas do cliente 'Cerealista' vencerá em outubro de 2025",
+     "emitente", None, "Cerealista", date(2025, 10, 1)),
+])
+def test_interpreta_parcelas_por_pessoa(pergunta, papel, documento, nome, inicio):
+    r = agent_RAG.interpretar_pergunta_parcelas(pergunta, hoje=date(2026, 11, 30))
+    assert r["pessoa"] == {"documento": documento, "nome": nome, "papel": papel}
+    assert r["inicio"] == inicio and r["situacao"] == "em aberto"
+
+
+def test_a_partir_de_nao_tem_data_final():
+    r = agent_RAG.interpretar_pergunta_parcelas("Parcelas a pagar a partir de outubro de 2025", hoje=date(2026, 11, 30))
+    assert r["inicio"] == date(2025, 10, 1) and r["fim"] is None and r["periodo"] == "a partir de 01/10/2025"
+    assert r["pessoa"] is None
+
+
+def _lancar_faturado(client, nf, valor, data, faturado, documento, tipo="Despesa", emitente="Posto"):
+    res = client.post("/api/movimentos", json={
+        "tipo": tipo, "numero_nota_fiscal": nf, "valor_total": valor, "emitente_nome": emitente,
+        "destinatario_nome": faturado, "destinatario_documento": documento, "quantidade_parcelas": 1,
+        "data_emissao": data, "descricao_produtos": "Diesel",
+        "categorias": ["MANUTENÇÃO E OPERAÇÃO"] if tipo == "Despesa" else ["VENDA DE PRODUÇÃO AGRÍCOLA"],
+    })
+    assert res.status_code == 201, res.get_json()
+
+
+@pytest.mark.parametrize("modo", ["simples", "embeddings"])
+def test_parcelas_do_faturado_a_partir_de_um_mes_sem_chave(client, monkeypatch, modo):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    # A parcela única vence um dia depois da emissão.
+    _lancar_faturado(client, "1", 1000, "2025-10-05", "BELTRANO DE SOUZA", "123.456.789-09")
+    _lancar_faturado(client, "2", 500.50, "2026-03-10", "BELTRANO DE SOUZA", "123.456.789-09")
+    _lancar_faturado(client, "3", 300, "2025-12-01", "BELTRANO DE SOUZA", "123.456.789-09",
+                     tipo="Receita", emitente="Cerealista")
+    _lancar_faturado(client, "4", 9999, "2025-09-10", "BELTRANO DE SOUZA", "123.456.789-09")  # vence antes
+    _lancar_faturado(client, "5", 7777, "2025-11-10", "CICLANO DA SILVA", "987.654.321-00")    # outro faturado
+    agente = Agent3()
+    esperado = ("**Total das parcelas de BELTRANO DE SOUZA com vencimento a partir de 01/10/2025: "
+                "R$ 1.800,50 (3 parcela(s))**")
+    perguntas = [
+        'Qual o valor total das parcelas que vencerão a partir de outubro de 2025 do faturado "BELTRANO DE SOUZA"?',
+        "Qual o total das parcelas do faturado BELTRANO DE SOUZA, CPF 12345678909, que vão vencer a partir de 10/2025?",
+        "Parcelas do faturado BELTRANO DE SOUZA a partir de outubro de 2025",
+    ]
+    for pergunta in perguntas:
+        r = agente.run_query(pergunta, modo)
+        assert r["resposta"].startswith(esperado), r["resposta"]
+        assert "Contas a pagar:" in r["resposta"] and "Contas a receber:" in r["resposta"]
+        assert sorted(f["numero_nota_fiscal"] for f in r["fontes"]) == ["1", "2", "3"]
+        assert r["busca"] == "parcelas em aberto por vencimento por pessoa"
+
+
+def test_faturado_fora_do_cadastro_avisa(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _lancar_faturado(client, "1", 1000, "2025-10-05", "BELTRANO DE SOUZA", "123.456.789-09")
+    agente = Agent3()
+    r = agente.run_query('Parcelas que vencerão a partir de outubro de 2025 do faturado "FULANO DE TAL"')
+    assert "Não encontrei FULANO DE TAL no cadastro" in r["resposta"] and r["fontes"] == []
+    r = agente.run_query("Parcelas que vencerão a partir de outubro de 2025 do faturado FULANO DE TAL")
+    assert "Não identifiquei o faturado" in r["resposta"] and r["fontes"] == []
+
+
 @pytest.mark.parametrize("pergunta, tipos, inicio", [
     ("Quanto gastei no mês de outubro e quanto recebi", ["Despesa", "Receita"], date(2026, 10, 1)),
     ("Quanto gastei e quanto vendi em setembro de 2026", ["Despesa", "Receita"], date(2026, 9, 1)),
