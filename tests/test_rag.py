@@ -69,7 +69,7 @@ def test_rag_simples_limita_a_20_ativos_e_monta_prompt(client, gemini):
     ids = [_lancar(client, f"NF{i}", f"Fornecedor {i}", "Peças diversas", data=f"2025-01-{i + 1:02d}") for i in range(22)]
     client.patch(f"/api/movimentos/{ids[-1]}/status", json={"status": "inativo"})
 
-    resultado = Agent3(api_key="teste").run_query("Resuma as compras de peças", "simples")
+    resultado = Agent3(api_key="teste").run_query("Resuma minhas compras recentes", "simples")
 
     assert resultado["resposta"] == "Resposta gerada com base nos dados."
     assert len(resultado["fontes"]) == 20
@@ -77,7 +77,7 @@ def test_rag_simples_limita_a_20_ativos_e_monta_prompt(client, gemini):
     assert ids[-1] not in usados                    # inativo fica fora
     assert usados[0] == ids[-2]                      # mais recente primeiro
     prompt = gemini.prompts[0]
-    assert "Pergunta: Resuma as compras de peças\n" in prompt
+    assert "Pergunta: Resuma minhas compras recentes\n" in prompt
     assert "Despesas (Contas a Pagar): 21 lançamentos ativos" in prompt
     assert gemini.textos_vetorizados == []           # modo simples não usa embeddings
 
@@ -711,3 +711,33 @@ def test_total_por_produto_ignora_artigos_local_e_plural(client, monkeypatch):
         r = Agent3(api_key=None).run_query(pergunta, "simples")
         assert {f["numero_nota_fiscal"] for f in r["fontes"]} == {"1", "2"}, pergunta
         assert "R$ 700,00" in r["resposta"]
+
+
+@pytest.mark.parametrize("pergunta, notas", [
+    ("Quanto gastei com combustível", {"1", "2"}),
+    ("Quanto gastei com defensivos", {"3"}),
+    ("Quanto gastei com EPI", {"4"}),
+    ("Quanto gastei com vacinas para o gado", {"5"}),
+    ("Quanto gastei com peças do trator", {"6"}),
+])
+def test_total_com_palavra_generica_soma_o_grupo(client, monkeypatch, pergunta, notas):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    for nf, produto in (("1", "Gasolina comum (litro)"), ("2", "Arla 32 (balde 20 L)"), ("3", "Herbicida glifosato"),
+                        ("4", "Botina de segurança"), ("5", "Vacina contra febre aftosa"), ("6", "Kit de buchas do trator"),
+                        ("7", "Esterco bovino curtido")):
+        _lancar(client, nf, f"Fornecedor {nf}", produto)
+    r = Agent3(api_key=None).run_query(pergunta, "simples")
+    assert {f["numero_nota_fiscal"] for f in r["fontes"]} == notas
+
+
+def test_gastos_com_produto_entrega_todas_as_notas_e_soma_so_despesas(client, gemini, monkeypatch):
+    ids = [_lancar(client, str(i), "Posto", "Arla 32 (balde 20 L)", valor=10 * i) for i in range(1, 4)]
+    for i in range(4, 30):
+        _lancar(client, str(i), "Loja", "Parafuso", valor=1)
+    frete = _lancar(client, "99", "Vizinho", "Frete com caminhão próprio", valor=500, tipo="Receita")
+    citar = " ".join(f"#{i}" for i in ids + [frete])
+    monkeypatch.setattr(gemini, "generate_content",
+                        lambda model, contents, config: SimpleNamespace(text=f"Lançamentos {citar}."))
+    r = Agent3(api_key="teste").run_query("Quais foram meus gastos com combustível?", "simples")
+    assert r["resposta"].startswith("**Total gasto: R$ 60,00 (3 lançamento(s))**")
+    assert "Total recebido" not in r["resposta"]
