@@ -37,13 +37,15 @@ agent2 = Agent2()
 # Cargas diretas são detectadas pela pesquisa e atualizadas fora da requisição.
 # =====================================================================
 ROTAS_QUE_ALTERAM_LANCAMENTOS = ("/api/movimentos", "/api/confirmar-lancamento", "/api/parcelas", "/api/pessoas", "/api/classificacoes")
-_indexacao = {"trava": threading.Lock(), "rodando": False, "pendente": False}
+_indexacao = {"trava": threading.Lock(), "rodando": False, "pendente": False, "inicio": 0.0}
+INDEXACAO_TRAVADA_S = 600  # thread rodando há mais que isso é considerada travada
 
 
 def _indexar_em_segundo_plano(api_key=None):
     while True:
         try:
-            info = Agent3(api_key=os.getenv("GEMINI_API_KEY") or api_key).atualizar_indice()
+            # A chave digitada na tela vem primeiro: é a que comprovadamente está funcionando.
+            info = Agent3(api_key=api_key or os.getenv("GEMINI_API_KEY")).atualizar_indice()
             if info.get("atualizados_agora") or info.get("removidos_agora"):
                 app.logger.info("Índice RAG atualizado em segundo plano: %s", info)
         except Exception:
@@ -61,10 +63,11 @@ def _agendar_atualizacao_indice(api_key=None, houve_gravacao=False):
     if app.config.get("TESTING") or not (os.getenv("GEMINI_API_KEY") or api_key):
         return
     with _indexacao["trava"]:
-        if _indexacao["rodando"]:
+        if _indexacao["rodando"] and monotonic() - _indexacao["inicio"] < INDEXACAO_TRAVADA_S:
             _indexacao["pendente"] |= houve_gravacao
         else:
             _indexacao["rodando"] = True
+            _indexacao["inicio"] = monotonic()
             try:
                 threading.Thread(target=_indexar_em_segundo_plano, args=(api_key,), daemon=True).start()
             except RuntimeError:

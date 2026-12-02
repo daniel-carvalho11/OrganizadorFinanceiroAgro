@@ -74,6 +74,10 @@ PRAZO_CONSULTA_S = 50
 TRAVA_INDICE_PG = 24681357  # pg_advisory_xact_lock: um worker por vez atualiza o índice
 
 
+class IndiceOcupado(RuntimeError):
+    """Outro processo está gravando o índice; a consulta não espera por ele."""
+
+
 class ErroConsultaRAG(RuntimeError):
     """Falha operacional associada a uma etapa da consulta."""
 
@@ -597,6 +601,12 @@ class Agent3:
                         modo, busca, len(registros), (time.monotonic() - inicio) * 1000)
             etapa = "montagem do contexto"
             contexto = self._montar_contexto(registros, busca, session)
+            do_produto = [r for r in registros if r.get("do_produto")]
+            if do_produto:
+                contexto = (f"Notas confirmadas no banco que citam \"{do_produto[0]['do_produto']}\" nos produtos: "
+                            + ", ".join(f"#{r['movimento'].id_movimento_contas}" for r in do_produto)
+                            + ". Responda com estas notas; não inclua outras como gasto/venda do produto.\n\n"
+                            + contexto)
             resultado = self._resultado(query, modo, "", None, registros, info_indice)
             resultado["busca"] = busca
             if not self.db_session:
@@ -614,7 +624,11 @@ class Agent3:
                 resposta, modelo = self._resposta_sem_llm(registros), None
                 resultado["sem_llm"] = True
             fontes = self._fontes_citadas(resposta, resultado["fontes"])
-            if modelo:
+            if do_produto:
+                # Total garantido pelo banco: só as notas que citam o produto, mesmo que o Gemini cite outras.
+                fontes = self._fontes_do_produto(fontes, do_produto)
+                resposta = self._total_produto(do_produto) + resposta
+            elif modelo:
                 resposta = self._total_citados(fontes, consulta) + resposta
             resultado.update(resposta=resposta, modelo=modelo, fontes=fontes)
             return resultado
@@ -727,14 +741,37 @@ class Agent3:
             return registros
         por_id = {r["movimento"].id_movimento_contas: r for r in registros}
         ids = {m.id_movimento_contas for m in notas}
-        return ([por_id.get(m.id_movimento_contas) or {"movimento": m, "texto": self._texto_movimento(m)} for m in notas]
-                + [r for r in registros if r["movimento"].id_movimento_contas not in ids])
+        do_produto = []
+        for m in notas:
+            registro = dict(por_id.get(m.id_movimento_contas) or {"movimento": m, "texto": self._texto_movimento(m)})
+            registro["do_produto"] = produto.strip()
+            do_produto.append(registro)
+        return do_produto + [r for r in registros if r["movimento"].id_movimento_contas not in ids]
+
+    @staticmethod
+    def _fontes_do_produto(fontes, do_produto):
+        """Notas do produto no topo (marcadas como citadas); as demais citadas pelo modelo perdem a marca."""
+        ids = [r["movimento"].id_movimento_contas for r in do_produto]
+        por_id = {f["id_movimento_contas"]: f for f in fontes}
+        topo = [dict(por_id[i], citado=True) for i in ids if i in por_id]
+        resto = [{k: v for k, v in f.items() if k != "citado"} for f in fontes if f["id_movimento_contas"] not in set(ids)]
+        return topo + resto
+
+    @staticmethod
+    def _total_produto(do_produto):
+        notas = [r["movimento"] for r in do_produto]
+        rotulo = "Total gasto" if notas[0].tipo == "Despesa" else "Total recebido"
+        return (f"**{rotulo} com {do_produto[0]['do_produto']}: {_moeda(sum(m.valor_total or 0 for m in notas))} "
+                f"({len(notas)} lançamento(s))** — soma calculada pelo sistema com todas as notas do banco "
+                f"que citam o produto.\n\n")
 
     @staticmethod
     def _total_citados(fontes, consulta=""):
         """Total dos lançamentos citados, somado pelo sistema (o modelo erra contas).
         Pergunta só sobre gastos mostra só o total gasto; só sobre vendas, só o recebido."""
         palavras = _termos(consulta)
+        if palavras & {"maior", "maiores", "menor", "menores", "ultima", "ultimo", "primeira", "primeiro"}:
+            return ""  # pergunta de ranking ("maior venda"): somar as notas citadas não responde nada
         gastos = bool(palavras & {"gastei", "gasto", "gastos", "despesa", "despesas", "comprei", "compras", "paguei"})
         vendas = bool(palavras & {"vendi", "venda", "vendas", "recebi", "receita", "receitas", "recebimentos", "faturei"})
         tipos = [("Despesa", "Total gasto"), ("Receita", "Total recebido")]
@@ -939,13 +976,23 @@ class Agent3:
     def _retrieve_data_embeddings(self, query: str, session: Session, prazo) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
         """RAG com embeddings: compara o vetor da pergunta com o índice vetorial dos lançamentos."""
         movimentos, existentes, textos, _, pendentes, removidos = self._estado_indice(session)
+        atualizados_agora = 0
+        if 0 < len(pendentes) + len(removidos) <= LOTE_EMBEDDING and prazo - time.monotonic() > 25:
+            # Poucas notas pendentes: indexa agora (~1 s), sem depender da indexação em segundo plano.
+            try:
+                atualizados_agora = self._sincronizar_indice(
+                    session, prazo=min(prazo, time.monotonic() + 8), esperar=False)["atualizados_agora"]
+            except Exception as erro:  # índice ocupado ou Gemini indisponível: segue com o índice atual
+                session.rollback()
+                logger.warning("Indexação durante a consulta não concluída (%s)", type(erro).__name__)
+            movimentos, existentes, textos, _, pendentes, removidos = self._estado_indice(session)
         ids_pendentes = {m.id_movimento_contas for m in pendentes}
         indice = []
         for m in movimentos:
             mid = m.id_movimento_contas
             if mid not in ids_pendentes:
                 indice.append((m, self._texto_movimento(m), _ler_vetor(existentes[mid])))
-        info = {"total_indexados": len(indice), "atualizados_agora": 0, "removidos_agora": 0,
+        info = {"total_indexados": len(indice), "atualizados_agora": atualizados_agora, "removidos_agora": 0,
                 "pendentes": len(ids_pendentes) + len(removidos)}
         if not indice:
             return self._registros_textuais(query, movimentos), info
@@ -1016,7 +1063,7 @@ class Agent3:
         removidos = [emb for mid, emb in existentes.items() if mid not in textos]
         return movimentos, existentes, textos, hashes, pendentes, removidos
 
-    def _sincronizar_indice(self, session: Session) -> Dict[str, int]:
+    def _sincronizar_indice(self, session: Session, prazo=None, esperar=True) -> Dict[str, int]:
         """Mantém a tabela rag_embeddings igual aos lançamentos ativos.
 
         Gera embeddings só para lançamentos novos ou alterados (hash do texto diferente)
@@ -1031,7 +1078,7 @@ class Agent3:
         atualizados = 0
         excluidos = 0
         if ids_removidos:
-            self._travar_indice(session)
+            self._travar_indice(session, esperar)
             ativos = session.query(MovimentoContas.id_movimento_contas).filter_by(status="ativo")
             excluidos = session.query(RagEmbedding).filter(
                 RagEmbedding.id_movimento_contas.in_(ids_removidos),
@@ -1049,8 +1096,8 @@ class Agent3:
                 time.sleep(max(0.0, 60 - (agora - enviados[0][0])) + 0.5)
                 enviados = []
             enviados.append((time.monotonic(), len(lote)))
-            vetores = self._embed([textos[mid] for mid in lote], "RETRIEVAL_DOCUMENT")
-            self._travar_indice(session)
+            vetores = self._embed([textos[mid] for mid in lote], "RETRIEVAL_DOCUMENT", prazo)
+            self._travar_indice(session, esperar)
             atuais = self._consulta_ativos(session).filter(MovimentoContas.id_movimento_contas.in_(lote)).populate_existing()
             por_id = {m.id_movimento_contas: self._texto_movimento(m, para_indice=True) for m in atuais}
             existentes = {e.id_movimento_contas: e for e in session.query(RagEmbedding).filter(
@@ -1078,9 +1125,13 @@ class Agent3:
                 "atualizados_agora": atualizados, "removidos_agora": excluidos}
 
     @staticmethod
-    def _travar_indice(session):
-        if session.get_bind().dialect.name == "postgresql":
+    def _travar_indice(session, esperar=True):
+        if session.get_bind().dialect.name != "postgresql":
+            return
+        if esperar:
             session.execute(text("SELECT pg_advisory_xact_lock(:chave)"), {"chave": TRAVA_INDICE_PG})
+        elif not session.execute(text("SELECT pg_try_advisory_xact_lock(:chave)"), {"chave": TRAVA_INDICE_PG}).scalar():
+            raise IndiceOcupado()
 
     def _embed(self, textos: List[str], task_type: str, prazo=None) -> List[List[float]]:
         """Converte textos em vetores (embeddings) com o modelo de embeddings do Gemini."""

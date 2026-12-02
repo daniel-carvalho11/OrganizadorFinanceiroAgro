@@ -128,7 +128,7 @@ def test_perguntas_com_e_sem_interrogacao_usam_a_mesma_busca(client, gemini, mod
             dados = res.get_json()
             assert dados["pergunta"] == variante
             direta = pergunta.startswith(("Quanto custou", "Quais notas incluem"))
-            assert (nf in dados["resposta"]) if direta else (dados["resposta"] == "Resposta gerada com base nos dados.")
+            assert (nf in dados["resposta"]) if direta else dados["resposta"].endswith("Resposta gerada com base nos dados.")
             fontes = [fonte["numero_nota_fiscal"] for fonte in dados["fontes"]]
             assert nf in fontes
             if modo == "embeddings":
@@ -214,8 +214,9 @@ def test_rota_rag_consulta(client, gemini):
     assert res.status_code == 200, corpo
     assert corpo["status"] == "success" and corpo["modo"] == "embeddings"
     assert corpo["resposta"] and len(corpo["fontes"]) == 1
-    assert corpo["busca"] == "textual" and corpo["indice"]["pendentes"] == 1
-    assert gemini.textos_vetorizados == []
+    # A nota pendente é indexada durante a própria consulta (poucas pendentes).
+    assert corpo["busca"] == "semântica e textual"
+    assert corpo["indice"]["pendentes"] == 0 and corpo["indice"]["atualizados_agora"] == 1
 
 
 def test_indice_parcial_inclui_nota_pendente_por_texto(client, gemini):
@@ -228,9 +229,9 @@ def test_indice_parcial_inclui_nota_pendente_por_texto(client, gemini):
     resultado = agente.run_query("Pesquisar adubo NPK", "embeddings")
 
     assert resultado["busca"] == "semântica e textual"
-    assert resultado["indice"]["pendentes"] == 1
+    assert resultado["indice"]["pendentes"] == 0 and resultado["indice"]["atualizados_agora"] == 1
     assert resultado["fontes"][0]["numero_nota_fiscal"] == "2"
-    assert gemini.textos_vetorizados == ["Pesquisar adubo NPK"]
+    assert gemini.textos_vetorizados[-1] == "Pesquisar adubo NPK" and len(gemini.textos_vetorizados) == 2
 
 
 def test_nf_antiga_limita_contexto_a_nota_referenciada(client, gemini):
@@ -487,11 +488,11 @@ def test_indice_retoma_do_lote_que_falhou(client, gemini, monkeypatch):
     embed = agente._embed
     chamadas = []
 
-    def falhar_no_segundo(textos, tipo):
+    def falhar_no_segundo(textos, tipo, prazo=None):
         chamadas.extend(textos)
         if len(chamadas) == 2:
             raise agent_RAG.ErroConsultaRAG("Quota", 503)
-        return embed(textos, tipo)
+        return embed(textos, tipo, prazo)
 
     monkeypatch.setattr(agente, "_embed", falhar_no_segundo)
     with pytest.raises(agent_RAG.ErroConsultaRAG):
@@ -739,5 +740,40 @@ def test_gastos_com_produto_entrega_todas_as_notas_e_soma_so_despesas(client, ge
     monkeypatch.setattr(gemini, "generate_content",
                         lambda model, contents, config: SimpleNamespace(text=f"Lançamentos {citar}."))
     r = Agent3(api_key="teste").run_query("Quais foram meus gastos com combustível?", "simples")
-    assert r["resposta"].startswith("**Total gasto: R$ 60,00 (3 lançamento(s))**")
+    assert r["resposta"].startswith("**Total gasto com combustível: R$ 60,00 (3 lançamento(s))**")
     assert "Total recebido" not in r["resposta"]
+    assert {f["id_movimento_contas"] for f in r["fontes"] if f.get("citado")} == set(ids)
+
+
+def test_nota_extra_citada_pelo_modelo_nao_entra_no_total(client, gemini, monkeypatch):
+    pneu = _lancar(client, "1", "Auto Peças", "Pneu para caminhão", valor=1000)
+    lona = _lancar(client, "2", "Auto Peças", "Lona de freio para caminhão", valor=200)
+    colheita = _lancar(client, "3", "Serviços", "Serviço de colheita de soja", valor=1427.52)
+    monkeypatch.setattr(gemini, "generate_content", lambda model, contents, config: SimpleNamespace(
+        text=f"Gastos: Lançamento #{pneu}, Lançamento #{colheita}."))
+    for modo in ("simples", "embeddings"):
+        r = Agent3(api_key="teste").run_query("Quais foram meus gastos com o caminhão da fazenda?", modo)
+        assert r["resposta"].startswith("**Total gasto com o caminhão da fazenda: R$ 1.200,00 (2 lançamento(s))**")
+        citados = {f["id_movimento_contas"] for f in r["fontes"] if f.get("citado")}
+        assert citados == {pneu, lona}
+    assert "Notas confirmadas no banco que citam" in gemini.prompts[-1] if gemini.prompts else True
+
+
+def test_consulta_nao_espera_indexacao_em_andamento(client, gemini, monkeypatch):
+    _lancar(client, "1", "Posto", "Diesel")
+    agente = Agent3(api_key="teste")
+
+    def ocupado(session, esperar=True):
+        raise agent_RAG.IndiceOcupado()
+
+    monkeypatch.setattr(agent_RAG.Agent3, "_travar_indice", staticmethod(ocupado))
+    r = agente.run_query("Gastos com diesel", "embeddings")
+    assert r["indice"]["pendentes"] == 1 and r["fontes"]
+
+
+def test_pergunta_de_maior_venda_nao_ganha_total_somado(client, gemini, monkeypatch):
+    venda = _lancar(client, "1", "Cerealista", "Soja", valor=900, tipo="Receita")
+    monkeypatch.setattr(gemini, "generate_content",
+                        lambda model, contents, config: SimpleNamespace(text=f"A maior venda foi o Lançamento #{venda}."))
+    r = Agent3(api_key="teste").run_query("Qual foi minha maior venda?", "simples")
+    assert r["resposta"] == f"A maior venda foi o Lançamento #{venda}."
