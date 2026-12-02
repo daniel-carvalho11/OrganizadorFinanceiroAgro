@@ -700,3 +700,14 @@ def test_parcela_que_vence_nao_desatualiza_o_indice(client, gemini, monkeypatch)
         Data.dia = date(2026, 3, 1)  # a parcela passou a estar vencida
         assert agente._estado_indice(s)[4] == []
         assert "(vencida)" in agente._texto_movimento(agente._consulta_ativos(s).first())
+
+
+def test_total_por_produto_ignora_artigos_local_e_plural(client, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _lancar(client, "1", "Auto Peças", "Pneu para caminhão", valor=500)
+    _lancar(client, "2", "Auto Peças", "Lona de freio para caminhão", valor=200)
+    _lancar(client, "3", "Seguros", "Seguro da caminhonete da fazenda", valor=90)
+    for pergunta in ("Quanto gastei com o caminhão da fazenda", "Quanto gastei com caminhões"):
+        r = Agent3(api_key=None).run_query(pergunta, "simples")
+        assert {f["numero_nota_fiscal"] for f in r["fontes"]} == {"1", "2"}, pergunta
+        assert "R$ 700,00" in r["resposta"]

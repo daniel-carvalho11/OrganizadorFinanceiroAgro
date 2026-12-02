@@ -356,15 +356,31 @@ _GRUPOS_SINONIMOS = (
 SINONIMOS = {palavra: grupo - {palavra} for grupo in _GRUPOS_SINONIMOS for palavra in grupo}
 
 
+# Palavras que não identificam o produto: "o caminhão da fazenda" procura só "caminhão".
+PALAVRAS_SEM_PRODUTO = frozenset(
+    "o a os as de do da dos das para no na nos nas com e meu minha meus minhas nosso nossa "
+    "fazenda propriedade sitio chacara".split()
+)
+
+
+def _singular(palavra):
+    """Plural simples: caminhões -> caminhao, pneus -> pneu (para comparar pergunta e descrição)."""
+    if palavra.endswith("oes") and len(palavra) > 4:
+        return palavra[:-3] + "ao"
+    if palavra.endswith("s") and len(palavra) > 3:
+        return palavra[:-1]
+    return palavra
+
+
 def _menciona_produto(descricao, produto):
-    termos = _termos(produto) - {"o", "a", "os", "as", "de", "do", "da", "para"}
+    termos = _termos(produto) - PALAVRAS_SEM_PRODUTO
     palavras = _termos(descricao or "")
     if termos in ({"adubo"}, {"adubos"}, {"fertilizante"}, {"fertilizantes"}):
         return bool(palavras & FERTILIZANTES)
     if len(termos) == 1 and termos <= {"maquina", "maquinas", "maquinario", "peca", "pecas"}:
         # Palavra genérica: vale qualquer item de máquina; peças específicas (ex.: rolamento) seguem literais.
         return bool(palavras & MAQUINAS)
-    return bool(termos) and termos <= palavras
+    return bool(termos) and {_singular(t) for t in termos} <= {_singular(p) for p in palavras}
 
 
 SYSTEM_INSTRUCTION = """Você é um assistente de gestão financeira de uma propriedade rural.
