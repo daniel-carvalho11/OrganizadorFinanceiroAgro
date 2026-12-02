@@ -30,14 +30,14 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
-from sqlalchemy import func, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, selectinload
 from sqlalchemy.orm.exc import StaleDataError
 
 from database import SessionLocal
 from models import Classificacao, MovimentoContas, MovimentoHasClassificacao, Parcela, Pessoa, RagEmbedding
-from servico_persistencia import normalizar_numero_nf
+from servico_persistencia import normalizar_numero_nf, sem_mascara
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -205,6 +205,11 @@ AGRUPAMENTOS = {"fornecedor", "fornecedores", "cliente", "clientes", "categoria"
                 "classificacao", "classificacoes", "mes", "meses", "tipo", "tipos", "cada"}
 
 
+def _sem_acento(texto):
+    texto = unicodedata.normalize("NFKD", (texto or "").lower())
+    return "".join(letra for letra in texto if not unicodedata.combining(letra))
+
+
 def _mes_numero(nome):
     nome = _termos(nome).pop() if _termos(nome) else ""
     for indice, mes in enumerate(MESES):
@@ -256,29 +261,94 @@ def interpretar_pergunta_total(consulta, hoje=None):
     return {"tipo": tipo, "produto": produto, "inicio": inicio, "fim": fim, "periodo": rotulo, "escala": escala}
 
 
+_DOCUMENTOS_PARCELAS = r"(?:contas?|parcelas?|notas?|pagamentos?|recebimentos?|duplicatas?|boletos?)"
 PERGUNTA_PARCELAS = re.compile(
-    r"(?=.*\b(?P<situacao>vencidas?|atrasad[ao]s?|em\s+aberto|abertas?|a\s+vencer|vencendo|vencem|vence|pendentes?)\b)"
-    r"(?=.*\b(?:contas?|parcelas?|notas?|pagamentos?|recebimentos?|duplicatas?|boletos?)\b).*",
+    r"(?=.*\b(?P<situacao>vencidas?|atrasad[ao]s?|em\s+aberto|abertas?|a\s+vencer|vencendo|vencem|vence"
+    r"|vencer[aã]o|vencer[aá]|v[aã]o\s+vencer|pendentes?)(?!\w))"
+    rf"(?=.*\b{_DOCUMENTOS_PARCELAS}\b).*",
+    re.I,
+)
+MENCIONA_PARCELAS = re.compile(rf"\b{_DOCUMENTOS_PARCELAS}\b", re.I)
+# "a partir de outubro de 2025", "a partir de 10/2025", "desde 01/10/2025": vencimento sem data final.
+A_PARTIR_DE = re.compile(
+    r"\b(?:a\s+partir\s+d[eo]|desde)\s+(?:(?:o\s+)?m[eê]s\s+de\s+|(?:o\s+)?dia\s+)?(?:"
+    r"(?P<dia>[0-3]?\d)/(?P<mes_dia>0?[1-9]|1[0-2])/(?P<ano_dia>[12]\d{3})"
+    r"|(?P<mes_num>0?[1-9]|1[0-2])\s*/\s*(?P<ano_num>[12]\d{3})"
+    rf"|(?P<mes>{_MES_RE})(?!\w)(?:\s*(?:de|/|-)\s*(?P<ano>[12]\d{{3}}))?)",
+    re.I,
+)
+# Pessoa citada na pergunta: CPF/CNPJ (com ou sem pontos e traço) ou nome entre aspas.
+DOCUMENTO_PESSOA = re.compile(
+    r"(?<![\d./-])(\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}|\d{3}\.?\d{3}\.?\d{3}-?\d{2})(?![\d./-])")
+NOME_ENTRE_ASPAS = re.compile(r"[\"“”'‘’]\s*([^\"“”'‘’]{2,}?)\s*[\"“”'‘’]")
+TERMOS_FATURADO = {"faturado", "faturada", "faturados", "destinatario", "destinataria"}
+TERMOS_EMITENTE = {"fornecedor", "fornecedora", "cliente", "emitente"}
+# Restos da frase depois de tirar a pessoa: "vencem em outubro de 2025 do faturado , CPF" -> "... de 2025".
+_RESTO_PESSOA = re.compile(
+    r"(?:[\s,.;:()-]+|\b(?:d[oa]s?|para|pel[oa]|o|a|faturad[oa]|fornecedora?|cliente|emitente|destinat[aá]ri[oa]"
+    r"|cpf|cnpj|nome|pessoa|documento)\b)*$",
     re.I,
 )
 
 
-def interpretar_pergunta_parcelas(consulta, hoje=None):
-    """Perguntas sobre parcelas vencidas / em aberto / a vencer, de contas a pagar ou a receber."""
-    m = PERGUNTA_PARCELAS.fullmatch(consulta.strip())
-    if not m:
+def _data_a_partir(m, hoje):
+    """Início do vencimento em "a partir de ...": o dia informado ou o dia 1º do mês."""
+    try:
+        if m["dia"]:
+            return date(int(m["ano_dia"]), int(m["mes_dia"]), int(m["dia"]))
+        if m["mes_num"]:
+            return date(int(m["ano_num"]), int(m["mes_num"]), 1)
+    except ValueError:
         return None
-    situacao = m["situacao"].lower()
-    periodo = _periodo_final(consulta.strip(), hoje or date.today())
+    mes = _mes_numero(m["mes"])
+    return date(int(m["ano"] or hoje.year), mes, 1) if mes else None
+
+
+def interpretar_pergunta_parcelas(consulta, hoje=None):
+    """Perguntas sobre parcelas vencidas / em aberto / a vencer, de contas a pagar ou a receber.
+    A pergunta pode citar uma pessoa pelo CPF/CNPJ ou pelo nome entre aspas: "faturado" filtra pelo
+    destinatário da nota; "fornecedor" ou "cliente", pelo emitente."""
+    hoje = hoje or date.today()
+    texto = consulta.strip()
+    documento = DOCUMENTO_PESSOA.search(texto)
+    nome = NOME_ENTRE_ASPAS.search(texto)
+    # A pessoa sai do texto antes de procurar a situação e o período ("vence" dentro de um nome não conta).
+    sem_pessoa = texto
+    for achado in sorted((a for a in (documento, nome) if a), key=lambda a: a.start(), reverse=True):
+        sem_pessoa = sem_pessoa[:achado.start()] + " " + sem_pessoa[achado.end():]
+    sem_pessoa = re.sub(r"\s+", " ", sem_pessoa).strip()
+
+    m = PERGUNTA_PARCELAS.fullmatch(sem_pessoa)
+    a_partir = A_PARTIR_DE.search(sem_pessoa)
+    inicio_a_partir = _data_a_partir(a_partir, hoje) if a_partir else None
+    if not m and not (inicio_a_partir and MENCIONA_PARCELAS.search(sem_pessoa)):
+        return None
+    situacao = m["situacao"].lower() if m else "em aberto"
+
+    termos = _termos(texto)
+    papel = "destinatario" if termos & TERMOS_FATURADO else "emitente" if termos & TERMOS_EMITENTE else None
+    pessoa = None
+    if documento or nome:
+        pessoa = {"documento": re.sub(r"\D", "", documento.group(1)) if documento else None,
+                  "nome": nome.group(1).strip() if nome else None, "papel": papel}
+    elif termos & {"faturado", "faturada"}:
+        # "do faturado BELTRANO DE SOUZA", sem aspas: o nome é procurado no cadastro durante a consulta.
+        pessoa = {"documento": None, "nome": None, "papel": papel}
+
+    periodo = None
+    if inicio_a_partir:
+        periodo = (inicio_a_partir, None, f"a partir de {_data(inicio_a_partir)}")
+    else:
+        encontrado = _periodo_final(_RESTO_PESSOA.sub("", sem_pessoa), hoje)
+        periodo = encontrado[:3] if encontrado else None
     if periodo:
         situacao = "em aberto"  # com período, filtra pelo vencimento dentro dele
     elif situacao in ("vencida", "vencidas") or situacao.startswith("atras"):
         situacao = "vencidas"
-    elif situacao.startswith(("a venc", "vencendo", "vencem", "vence")):
+    elif situacao.startswith(("a venc", "vencendo", "vencem", "vence", "vao", "vão")):
         situacao = "a vencer"
     else:
         situacao = "em aberto"
-    termos = _termos(consulta)
     tipo = None
     if termos & {"receber", "recebimento", "recebimentos", "clientes", "cliente", "vendas"}:
         tipo = "Receita"
@@ -286,7 +356,7 @@ def interpretar_pergunta_parcelas(consulta, hoje=None):
         tipo = "Despesa"
     return {"situacao": situacao, "tipo": tipo,
             "inicio": periodo[0] if periodo else None, "fim": periodo[1] if periodo else None,
-            "periodo": periodo[2] if periodo else None}
+            "periodo": periodo[2] if periodo else None, "pessoa": pessoa, "pergunta": texto}
 
 
 # Período em qualquer ponto da frase ("no mês de outubro e quanto recebi", "compras de outubro").
@@ -873,22 +943,47 @@ class Agent3:
         consulta = (
             session.query(Parcela, MovimentoContas)
             .join(MovimentoContas, MovimentoContas.id_movimento_contas == Parcela.id_movimento_contas)
-            .options(selectinload(MovimentoContas.emitente))
+            .options(selectinload(MovimentoContas.emitente), selectinload(MovimentoContas.destinatario))
             .filter(MovimentoContas.status == "ativo", Parcela.status == "aberta", Parcela.valor_saldo > 0)
         )
+        pessoa = filtro.get("pessoa")
+        pessoas = self._pessoas_citadas(session, pessoa, filtro.get("pergunta", query)) if pessoa else []
+        if pessoa and not pessoas:
+            citada = pessoa["nome"] or pessoa["documento"]
+            aviso = (f"Não encontrei {citada} no cadastro de pessoas, então não há parcelas para somar."
+                     if citada else "Não identifiquei o faturado na pergunta. Informe o CPF/CNPJ ou o nome "
+                                    "entre aspas, como está no cadastro.")
+            resultado = self._resultado(query, modo, aviso, None, [], None)
+            resultado["busca"] = "parcelas por pessoa"
+            return resultado
+        if pessoas:
+            ids = [p.id_pessoa for p in pessoas]
+            colunas = {"destinatario": [MovimentoContas.id_pessoa_destinatario],
+                       "emitente": [MovimentoContas.id_pessoa_emitente]}.get(
+                pessoa["papel"], [MovimentoContas.id_pessoa_destinatario, MovimentoContas.id_pessoa_emitente])
+            consulta = consulta.filter(or_(*(c.in_(ids) for c in colunas)))
         if filtro["tipo"]:
             consulta = consulta.filter(MovimentoContas.tipo == filtro["tipo"])
         if filtro["situacao"] == "vencidas":
             consulta = consulta.filter(Parcela.data_vencimento < hoje)
         elif filtro["situacao"] == "a vencer":
             consulta = consulta.filter(Parcela.data_vencimento >= hoje)
-        if filtro["inicio"]:
+        if filtro["inicio"] and filtro["fim"]:
             consulta = consulta.filter(Parcela.data_vencimento.between(filtro["inicio"], filtro["fim"]))
+        elif filtro["inicio"]:
+            consulta = consulta.filter(Parcela.data_vencimento >= filtro["inicio"])
         linhas_db = consulta.order_by(Parcela.data_vencimento, Parcela.id_parcela).all()
 
         rotulo_tipo = {"Despesa": "a pagar", "Receita": "a receber", None: "a pagar e a receber"}[filtro["tipo"]]
         quando = f"com vencimento {filtro['periodo']}" if filtro["periodo"] else f"até {_data(hoje)}"
         linhas = [f"Parcelas {filtro['situacao']} (contas {rotulo_tipo}), {quando}: {len(linhas_db)} parcela(s)."]
+        if pessoas or filtro["periodo"]:
+            # Total calculado pelo banco, na primeira linha: o modelo não refaz a soma.
+            de_quem = f" de {' / '.join(p.razao_social for p in pessoas)}" if pessoas else ""
+            situacao = "" if filtro["periodo"] else f" {filtro['situacao']}"
+            total = sum(p.valor_saldo for p, _ in linhas_db)
+            linhas.insert(0, f"**Total das parcelas{situacao}{de_quem} {quando}: {_moeda(total)} "
+                             f"({len(linhas_db)} parcela(s))**")
         for tipo, titulo in (("Despesa", "Contas a pagar"), ("Receita", "Contas a receber")):
             grupo = [(p, m) for p, m in linhas_db if m.tipo == tipo]
             if not grupo:
@@ -905,8 +1000,38 @@ class Agent3:
             linhas.append(f"Subtotal {titulo.lower()}: {_moeda(sum(p.valor_saldo for p, _ in grupo))}.")
         movimentos = list({m.id_movimento_contas: m for _, m in linhas_db}.values())
         resultado = self._resultado(query, modo, "\n".join(linhas), None, [{"movimento": m} for m in movimentos], None)
-        resultado["busca"] = f"parcelas {filtro['situacao']}" + (" por vencimento" if filtro["periodo"] else "")
+        resultado["busca"] = (f"parcelas {filtro['situacao']}" + (" por vencimento" if filtro["periodo"] else "")
+                              + (" por pessoa" if pessoas else ""))
         return resultado
+
+    @staticmethod
+    def _pessoas_citadas(session, pessoa, pergunta):
+        """Pessoas da pergunta: pelo CPF/CNPJ, pelo nome entre aspas ou, sem eles, pelo nome cadastrado
+        que aparece no texto ("do faturado BELTRANO DE SOUZA")."""
+        if pessoa["documento"]:
+            achadas = session.query(Pessoa).filter(sem_mascara(Pessoa.documento) == pessoa["documento"]).all()
+            if achadas:
+                return achadas
+        if pessoa["nome"]:
+            nome = pessoa["nome"].upper()
+            exatas = session.query(Pessoa).filter(or_(func.upper(Pessoa.razao_social) == nome,
+                                                      func.upper(Pessoa.nome_fantasia) == nome)).all()
+            return exatas or session.query(Pessoa).filter(or_(
+                Pessoa.razao_social.ilike(f"%{pessoa['nome']}%"), Pessoa.nome_fantasia.ilike(f"%{pessoa['nome']}%"))).all()
+        if pessoa["documento"]:
+            return []
+        texto = " " + " ".join(re.findall(r"[a-z0-9]+", _sem_acento(pergunta))) + " "
+        candidatas = []
+        for p in session.query(Pessoa).all():
+            for nome in (p.razao_social, p.nome_fantasia):
+                chave = " ".join(re.findall(r"[a-z0-9]+", _sem_acento(nome or "")))
+                if len(chave) >= 4 and f" {chave} " in texto:
+                    candidatas.append((len(chave), p))
+                    break
+        if not candidatas:
+            return []
+        maior = max(tamanho for tamanho, _ in candidatas)
+        return [p for tamanho, p in candidatas if tamanho == maior]
 
     @staticmethod
     def _resultado(query, modo, resposta, modelo, registros, info_indice) -> Dict[str, Any]:
