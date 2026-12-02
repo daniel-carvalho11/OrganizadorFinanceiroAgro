@@ -1167,9 +1167,11 @@ class Agent3:
         quando uma parcela vence, e a nota não volta a ficar pendente no índice a cada dia."""
         hoje = date.today()
         natureza = "Contas a Pagar" if m.tipo == "Despesa" else "Contas a Receber"
-        classificacoes = "; ".join(
+        # Ordem fixa: o PostgreSQL não garante a ordem das relações, e um texto que muda de ordem
+        # muda o hash e deixa a nota eternamente pendente no índice vetorial.
+        classificacoes = "; ".join(sorted(
             c.classificacao.descricao for c in m.classificacoes_associadas if c.classificacao
-        ) or "sem classificação"
+        )) or "sem classificação"
 
         parcelas = []
         for p in sorted(m.parcelas, key=lambda p: (p.data_vencimento or date.max, p.id_parcela or 0)):
@@ -1187,7 +1189,7 @@ class Agent3:
             f"Emitente: {_nome_pessoa(m.emitente)} | Destinatário: {_nome_pessoa(m.destinatario)}",
             f"Classificação: {classificacoes}",
             f"Produtos/serviços: {m.descricao_produtos or 'não informado'}",
-            *(Agent3._texto_item(item) for item in m.itens),
+            *(Agent3._texto_item(item) for item in sorted(m.itens, key=lambda i: i.id or 0)),
             "Parcelas: " + (" | ".join(parcelas) if parcelas else "nenhuma"),
         ])
 
