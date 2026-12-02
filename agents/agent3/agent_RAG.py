@@ -173,6 +173,9 @@ PADRAO_TOTAL_NF = re.compile(
 MESES = "janeiro fevereiro março abril maio junho julho agosto setembro outubro novembro dezembro".split()
 LISTA_PRODUTO = re.compile(
     r"quais (?:s[aã]o as )?notas(?: fiscais)? (?:incluem|cont[eê]m|mencionam|t[eê]m|possuem|com|de) (.+)", re.I)
+# "Quais foram meus gastos com o caminhão?": o banco entrega ao Gemini TODAS as notas do produto.
+GASTOS_PRODUTO = re.compile(
+    r"\b(?P<tipo>gastos?|despesas?|compras?|vendas?|receitas?|recebimentos?)\s+(?:com|de|em)\s+(?P<produto>.+)$", re.I)
 PRECO_ITEM = re.compile(rf"quanto custou (?:apenas )?(?:o |a )?(.+?) da (?:{PADRAO_NF.pattern})", re.I)
 FERTILIZANTES = {"adubo", "adubos", "fertilizante", "fertilizantes", "npk", "ureia"}
 
@@ -342,12 +345,32 @@ MAQUINAS = frozenset({
     "rolamento", "rolamentos", "pneu", "pneus", "hidraulico", "plantadeira", "pulverizador",
 })
 
+GADO = frozenset({"gado", "rebanho", "boi", "bois", "vaca", "vacas", "bezerro", "bezerros",  # sem "bovino": esterco bovino não é gado
+                  "novilha", "novilhas", "nelore", "mineral", "suplemento", "racao", "vacina", "vermifugo"})
+EPI = frozenset({"epi", "epis", "protecao", "seguranca", "oculos", "botina", "luva", "luvas", "protetor",
+                 "auricular", "mascara", "chapeu", "uniforme", "uniformes"})
+COMBUSTIVEIS = frozenset({"combustivel", "combustiveis", "diesel", "gasolina", "arla", "abastecimento", "etanol"})
+DEFENSIVOS = frozenset({"defensivo", "defensivos", "agrotoxico", "agrotoxicos", "herbicida", "fungicida",
+                        "inseticida", "glifosato"})
+
+# Palavras genéricas de uma pergunta de total: "quanto gastei com combustível" soma gasolina, diesel e arla.
+GENERICOS = {}
+for _palavras, _grupo in (
+    (("maquina", "maquinas", "maquinario", "peca", "pecas"), MAQUINAS),
+    (("combustivel", "combustiveis"), COMBUSTIVEIS),
+    (("defensivo", "defensivos", "agrotoxico", "agrotoxicos"), DEFENSIVOS),
+    (("epi", "epis"), EPI),
+    (("gado", "rebanho", "bovino", "bovinos"), GADO),
+    (("adubo", "adubos", "fertilizante", "fertilizantes"), FERTILIZANTES),
+):
+    GENERICOS.update(dict.fromkeys(_palavras, _grupo))
+
 # Sinônimos usados na busca textual (o modo Embeddings já entende essas relações pelo significado).
 _GRUPOS_SINONIMOS = (
-    {"gado", "rebanho", "boi", "bois", "vaca", "vacas", "bovino", "bovinos", "bezerro", "bezerros", "novilha",
-     "novilhas", "nelore", "mineral", "suplemento", "racao", "vacina", "vermifugo"},
-    {"epi", "epis", "protecao", "seguranca", "oculos", "botina", "luva", "luvas", "protetor", "auricular", "mascara"},
-    {"combustivel", "combustiveis", "diesel", "gasolina", "arla", "abastecimento"},
+    GADO,
+    EPI,
+    COMBUSTIVEIS,
+    DEFENSIVOS,
     {"adubo", "adubos", "fertilizante", "fertilizantes", "npk", "ureia", "potassio", "calcario", "gesso"},
     {"irrigacao", "gotejamento", "mangueira", "aspersor", "valvula"},
     {"cerca", "cercas", "mourao", "arame", "isolador", "grampo"},
@@ -375,11 +398,13 @@ def _singular(palavra):
 def _menciona_produto(descricao, produto):
     termos = _termos(produto) - PALAVRAS_SEM_PRODUTO
     palavras = _termos(descricao or "")
-    if termos in ({"adubo"}, {"adubos"}, {"fertilizante"}, {"fertilizantes"}):
-        return bool(palavras & FERTILIZANTES)
-    if len(termos) == 1 and termos <= {"maquina", "maquinas", "maquinario", "peca", "pecas"}:
-        # Palavra genérica: vale qualquer item de máquina; peças específicas (ex.: rolamento) seguem literais.
-        return bool(palavras & MAQUINAS)
+    especificos = {t for t in termos if t not in GENERICOS}
+    if termos and not especificos:
+        # Só palavras genéricas ("combustível", "peças"): vale qualquer produto do grupo.
+        grupo = set().union(*(GENERICOS[t] for t in termos))
+        return bool({_singular(p) for p in palavras} & {_singular(g) for g in grupo})
+    # "vacinas para o gado", "peças do trator": o termo específico decide (vacina, trator).
+    termos = especificos
     return bool(termos) and {_singular(t) for t in termos} <= {_singular(p) for p in palavras}
 
 
@@ -516,6 +541,8 @@ class Agent3:
             else:
                 registros = self._retrieve_data(consulta, session)
 
+            if not (numeros or total_nf or preco):
+                registros = self._incluir_notas_do_produto(consulta, session, registros)
             periodo = None if (numeros or total_nf or preco) else extrair_periodo(consulta)
             if periodo:
                 # Pergunta com período: o Gemini só recebe notas emitidas nele (as mais relevantes primeiro).
@@ -588,7 +615,7 @@ class Agent3:
                 resultado["sem_llm"] = True
             fontes = self._fontes_citadas(resposta, resultado["fontes"])
             if modelo:
-                resposta = self._total_citados(fontes) + resposta
+                resposta = self._total_citados(fontes, consulta) + resposta
             resultado.update(resposta=resposta, modelo=modelo, fontes=fontes)
             return resultado
         except ErroConsultaRAG:
@@ -682,11 +709,39 @@ class Agent3:
         topo = [dict(por_id[i], citado=True) for i in citados if i in por_id]
         return topo + [f for f in fontes if f["id_movimento_contas"] not in set(citados)]
 
+    def _incluir_notas_do_produto(self, consulta, session, registros):
+        """Pergunta sobre gastos/vendas de um produto: põe no início TODAS as notas do banco que o citam,
+        para o Gemini não depender só das notas que a busca recuperou."""
+        achado = GASTOS_PRODUTO.search(consulta)
+        if not achado:
+            return registros
+        produto = re.split(r"\s+(?:em|no|na|nos|nas|durante|desde|entre|neste|nesse|este|esse)\s+",
+                           achado["produto"], maxsplit=1, flags=re.I)[0]
+        if not (_termos(produto) - PALAVRAS_SEM_PRODUTO - PALAVRAS_BUSCA):
+            return registros
+        tipo = "Despesa" if achado["tipo"].lower().startswith(("gast", "desp", "compr")) else "Receita"
+        notas = [m for m in self._consulta_ativos(session).filter(MovimentoContas.tipo == tipo)
+                 .order_by(MovimentoContas.data_emissao.desc())
+                 if any(_menciona_produto(linha, produto) for linha in (m.descricao_produtos or "").splitlines())]
+        if not notas or len(notas) > MAX_K * 2:
+            return registros
+        por_id = {r["movimento"].id_movimento_contas: r for r in registros}
+        ids = {m.id_movimento_contas for m in notas}
+        return ([por_id.get(m.id_movimento_contas) or {"movimento": m, "texto": self._texto_movimento(m)} for m in notas]
+                + [r for r in registros if r["movimento"].id_movimento_contas not in ids])
+
     @staticmethod
-    def _total_citados(fontes):
-        """Total dos lançamentos citados, somado pelo sistema (o modelo erra contas)."""
+    def _total_citados(fontes, consulta=""):
+        """Total dos lançamentos citados, somado pelo sistema (o modelo erra contas).
+        Pergunta só sobre gastos mostra só o total gasto; só sobre vendas, só o recebido."""
+        palavras = _termos(consulta)
+        gastos = bool(palavras & {"gastei", "gasto", "gastos", "despesa", "despesas", "comprei", "compras", "paguei"})
+        vendas = bool(palavras & {"vendi", "venda", "vendas", "recebi", "receita", "receitas", "recebimentos", "faturei"})
+        tipos = [("Despesa", "Total gasto"), ("Receita", "Total recebido")]
+        if gastos != vendas:
+            tipos = tipos[:1] if gastos else tipos[1:]
         partes = []
-        for tipo, rotulo in (("Despesa", "Total gasto"), ("Receita", "Total recebido")):
+        for tipo, rotulo in tipos:
             valores = [f["valor_total"] for f in fontes if f.get("citado") and f["tipo"] == tipo]
             if valores:
                 partes.append(f"{rotulo}: {_moeda(sum(valores))} ({len(valores)} lançamento(s))")
